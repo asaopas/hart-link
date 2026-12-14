@@ -243,7 +243,7 @@ pub fn pack_text(text: &str, output_bytes: usize) -> Result<Vec<u8>, OperationEr
     }
     codes.resize(capacity, b' ' & 0x3f);
     let mut output = Vec::with_capacity(output_bytes);
-    for group in codes.chunks_exact(4) {
+    for group in codes.as_chunks::<4>().0 {
         output.push((group[0] << 2) | (group[1] >> 4));
         output.push((group[1] << 4) | (group[2] >> 2));
         output.push((group[2] << 6) | group[3]);
@@ -254,7 +254,7 @@ pub fn pack_text(text: &str, output_bytes: usize) -> Result<Vec<u8>, OperationEr
 /// Unpacks six-bit text and removes trailing spaces.
 pub fn unpack_text(bytes: &[u8]) -> String {
     let mut output = String::new();
-    for group in bytes.chunks_exact(3) {
+    for group in bytes.as_chunks::<3>().0 {
         let codes = [
             group[0] >> 2,
             ((group[0] & 0x03) << 4) | (group[1] >> 4),

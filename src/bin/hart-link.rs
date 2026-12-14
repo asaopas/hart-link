@@ -96,7 +96,9 @@ fn decode_hex(value: &str) -> Result<Vec<u8>, String> {
         return Err("odd number of hexadecimal digits".into());
     }
     compact
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .enumerate()
         .map(|(index, pair)| {
             let high = nibble(pair[0]).ok_or_else(|| format!("invalid digit at {index}"))?;

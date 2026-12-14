@@ -248,7 +248,7 @@ pub fn inspect_hex(value: &str) -> Result<FrameReport, InspectionIssue> {
         });
     }
     let mut bytes = Vec::with_capacity(compact.len() / 2);
-    for (pair_index, pair) in compact.chunks_exact(2).enumerate() {
+    for (pair_index, pair) in compact.as_chunks::<2>().0.iter().enumerate() {
         let offset = pair_index * 2;
         let high = hex_nibble(pair[0]).ok_or_else(|| InspectionIssue {
             code: "hex_digit",
