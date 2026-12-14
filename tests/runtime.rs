@@ -594,6 +594,68 @@ async fn adaptive_timeout_falls_back_within_the_original_retry_budget() {
     runner_task.await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn adaptive_timing_learns_from_the_wire_not_the_queue() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::{Instant, sleep};
+
+    let (stream, mut peer) = tokio::io::duplex(128);
+    let (client, runner) = LinkBuilder::from_stream(stream).build().unwrap();
+    let polling = Address::polling(3, Master::Primary).unwrap();
+    let session = DeviceSession::from_identity(client.clone(), polling, test_identity()).unwrap();
+    let managed = session.clone().managed_with_defaults();
+    let blocker = Request::new(polling, 1_u8, vec![]);
+    let expected_blocker = blocker.to_frame().unwrap().encode().unwrap();
+    let expected_managed = session
+        .request(&ReadPrimaryValue)
+        .unwrap()
+        .to_frame()
+        .unwrap()
+        .encode()
+        .unwrap();
+    let runner = tokio::spawn(runner.run());
+    let active = client.start_default(blocker).await.unwrap();
+    let mut buffer = vec![0; expected_blocker.len()];
+    peer.read_exact(&mut buffer).await.unwrap();
+    assert_eq!(buffer, expected_blocker);
+
+    let reply = |address| {
+        Frame {
+            preambles: 5,
+            kind: FrameKind::Response,
+            physical_layer: PhysicalLayer::Fsk,
+            address,
+            expansion: vec![],
+            wire_command: 1,
+            payload: vec![0, 0, 57, 0x42, 0xf7, 0, 0],
+            repair: None,
+        }
+        .encode()
+        .unwrap()
+    };
+    let device_time = Duration::from_millis(12);
+    let queue_time = Duration::from_millis(300);
+    let started = Instant::now();
+    let respond = async {
+        sleep(queue_time).await;
+        peer.write_all(&reply(polling)).await.unwrap();
+        let mut buffer = vec![0; expected_managed.len()];
+        peer.read_exact(&mut buffer).await.unwrap();
+        assert_eq!(buffer, expected_managed);
+        sleep(device_time).await;
+        peer.write_all(&reply(session.profile().address))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(managed.execute_default(&ReadPrimaryValue), respond);
+    assert!((result.unwrap().value - 123.5).abs() < f32::EPSILON);
+    assert_eq!(started.elapsed(), queue_time + device_time);
+    assert_eq!(managed.snapshot().learned_response, Some(device_time));
+    active.wait().await.unwrap();
+    drop((client, managed, session));
+    runner.await.unwrap();
+}
+
 #[tokio::test]
 async fn device_snapshot_preserves_successes_when_other_commands_fail() {
     let polling = Address::polling(3, Master::Primary).unwrap();
@@ -1156,7 +1218,12 @@ async fn calibration_timeout_never_repeats_the_physical_request() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(error, hart_link::ExchangeError::ResponseTimeout));
+    assert!(matches!(
+        error,
+        hart_link::ExchangeError::OutcomeUnknown(hart_link::channel::ChannelError::Timeout(
+            "response"
+        ))
+    ));
     assert_eq!(sends.load(std::sync::atomic::Ordering::Relaxed), 1);
     drop(client);
     runner_task.await.unwrap();

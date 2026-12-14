@@ -1,7 +1,7 @@
 //! Bounded extraction of DeviceInfo from an FDI container.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, btree_map::Entry},
     io::{Cursor, Read},
 };
 
@@ -187,18 +187,20 @@ pub fn import_package(
     if archive.len() > limits.files {
         return Err(PackageError::FileCount);
     }
+    archive.validate_header_consistency()?;
     let mut total = 0u64;
     let mut actual_json_bytes = 0u64;
     let mut devices = Vec::new();
     let mut skipped_json = Vec::new();
-    let mut package_keys = BTreeSet::new();
-    let mut staging = catalog.clone();
+    let mut staged = BTreeMap::new();
+    let mut remaining_profiles = catalog.limits().profiles.saturating_sub(catalog.len());
     for index in 0..archive.len() {
         let file = archive.by_index(index)?;
-        if file.name().len() > limits.file_name_bytes {
-            return Err(PackageError::FileNameSize(file.name().len()));
+        let name = file.name()?;
+        if name.len() > limits.file_name_bytes {
+            return Err(PackageError::FileNameSize(name.len()));
         }
-        let name = file.name().to_owned();
+        let name = name.into_owned();
         if file.enclosed_name().is_none() {
             return Err(PackageError::UnsafePath(name));
         }
@@ -212,9 +214,11 @@ pub fn import_package(
             return Err(PackageError::TotalSize);
         }
         if file.is_file() && name.to_ascii_lowercase().ends_with(".json") {
-            let capacity = usize::try_from(file.size().min(limits.file_bytes)).unwrap_or(0);
+            let remaining_bytes = limits.uncompressed_bytes - actual_json_bytes;
+            let allowed = remaining_bytes.min(limits.file_bytes);
+            let capacity = usize::try_from(file.size().min(allowed)).unwrap_or(0);
             let mut content = Vec::with_capacity(capacity);
-            let read_limit = limits.file_bytes.saturating_add(1);
+            let read_limit = allowed.saturating_add(1);
             file.take(read_limit).read_to_end(&mut content)?;
             if u64::try_from(content.len()).unwrap_or(u64::MAX) > limits.file_bytes {
                 return Err(PackageError::FileSize(name));
@@ -225,25 +229,40 @@ pub fn import_package(
             if actual_json_bytes > limits.uncompressed_bytes {
                 return Err(PackageError::TotalSize);
             }
-            match staging.load_json(&content) {
-                Ok(key) if package_keys.insert(key) => devices.push(key),
-                Ok(key) => {
-                    return Err(PackageError::DuplicateDevice {
-                        expanded_type: key.expanded_type,
-                        device_revision: key.device_revision,
-                    });
+            match catalog.parse_json(&content) {
+                Ok(profile) => {
+                    let key = profile.key;
+                    match staged.entry(key) {
+                        Entry::Occupied(_) => {
+                            return Err(PackageError::DuplicateDevice {
+                                expanded_type: key.expanded_type,
+                                device_revision: key.device_revision,
+                            });
+                        }
+                        Entry::Vacant(slot) => {
+                            if catalog.resolve(key).is_none() {
+                                remaining_profiles =
+                                    remaining_profiles.checked_sub(1).ok_or_else(|| {
+                                        crate::device::CatalogLoadError::Schema(
+                                            crate::device::SchemaError::CatalogProfileLimit(
+                                                catalog.limits().profiles,
+                                            ),
+                                        )
+                                    })?;
+                            }
+                            slot.insert(profile);
+                            devices.push(key);
+                        }
+                    }
                 }
-                Err(
-                    error @ (crate::device::CatalogLoadError::JsonLimit { .. }
-                    | crate::device::CatalogLoadError::Schema(
-                        crate::device::SchemaError::CatalogProfileLimit(_),
-                    )),
-                ) => return Err(PackageError::Device(error)),
+                Err(error @ crate::device::CatalogLoadError::JsonLimit { .. }) => {
+                    return Err(PackageError::Device(error));
+                }
                 Err(_) => skipped_json.push(name),
             }
         }
     }
-    *catalog = staging;
+    catalog.extend_validated(staged);
     Ok(PackageReport {
         devices,
         inspected_files: archive.len(),

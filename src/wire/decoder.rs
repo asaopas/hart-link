@@ -182,9 +182,30 @@ impl FrameDecoder {
 
     /// Adds a fragment and returns all completed events.
     pub fn push(&mut self, fragment: &[u8]) -> Vec<DecodeEvent> {
-        self.append_bounded(fragment);
         let mut events = Vec::new();
-        while events.len() < MAXIMUM_DECODE_EVENTS_PER_PUSH
+        self.push_into(fragment, &mut events);
+        events
+    }
+
+    pub(crate) fn push_into(&mut self, fragment: &[u8], events: &mut Vec<DecodeEvent>) {
+        events.clear();
+        if self.bytes.is_empty()
+            && fragment.len() >= usize::from(self.limits.minimum_preambles) + 5
+            && fragment.len() <= self.limits.buffer_capacity
+            && let DecoderStep::Frame {
+                frame,
+                consumed,
+                repaired,
+            } = Self::analyze(fragment, self.limits)
+        {
+            self.note_frame(repaired);
+            events.push(DecodeEvent::Frame(frame));
+            self.append_bounded(&fragment[consumed..]);
+        } else {
+            self.append_bounded(fragment);
+        }
+        while !self.bytes.is_empty()
+            && events.len() < MAXIMUM_DECODE_EVENTS_PER_PUSH
             && let Some(event) = self.next_event()
         {
             events.push(event);
@@ -193,7 +214,6 @@ impl FrameDecoder {
             self.statistics.event_limit_hits = self.statistics.event_limit_hits.saturating_add(1);
             self.retain_possible_preambles();
         }
-        events
     }
 
     /// Returns accumulated counters.
@@ -261,14 +281,17 @@ impl FrameDecoder {
                     repaired,
                 } => {
                     self.bytes.drain(..consumed);
-                    self.statistics.frames = self.statistics.frames.saturating_add(1);
-                    if repaired {
-                        self.statistics.repaired_frames =
-                            self.statistics.repaired_frames.saturating_add(1);
-                    }
+                    self.note_frame(repaired);
                     return Some(DecodeEvent::Frame(frame));
                 }
             }
+        }
+    }
+
+    fn note_frame(&mut self, repaired: bool) {
+        self.statistics.frames = self.statistics.frames.saturating_add(1);
+        if repaired {
+            self.statistics.repaired_frames = self.statistics.repaired_frames.saturating_add(1);
         }
     }
 
@@ -370,19 +393,20 @@ impl FrameDecoder {
 
     fn find_candidate(bytes: &[u8], limits: DecodeLimits) -> Option<(usize, usize, usize)> {
         let minimum_preambles = usize::from(limits.minimum_preambles);
-        bytes.iter().enumerate().find_map(|(index, byte)| {
-            if !Self::is_possible_delimiter(*byte, limits.checksum_policy) {
-                return None;
+        let mut preambles = 0;
+        for (index, &byte) in bytes.iter().enumerate() {
+            if byte == 0xff {
+                preambles = (preambles + 1).min(usize::from(u8::MAX));
+            } else {
+                if preambles >= minimum_preambles
+                    && Self::is_possible_delimiter(byte, limits.checksum_policy)
+                {
+                    return Some((index, index - preambles, preambles));
+                }
+                preambles = 0;
             }
-            let preamble_start = bytes[..index]
-                .iter()
-                .rposition(|value| *value != 0xff)
-                .map_or(0, |position| position + 1);
-            let preamble_count = index - preamble_start;
-            let retained_count = preamble_count.min(usize::from(u8::MAX));
-            let retained_start = index - retained_count;
-            (preamble_count >= minimum_preambles).then_some((index, retained_start, retained_count))
-        })
+        }
+        None
     }
 
     fn retain_possible_preambles(&mut self) {

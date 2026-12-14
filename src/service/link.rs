@@ -3,7 +3,7 @@ use std::{
     fmt,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -19,12 +19,13 @@ use crate::{
     channel::{ByteChannel, ChannelError},
     operation::{CommandCode, CommandOutcome, DeviceReply, Operation, OperationError, Request},
     service::{
-        BurstHub, QueueConfig, QueueConfigError, QueueError, QueueId, QueuePriority, QueueSnapshot,
+        AttemptDiagnostics, AttemptOutcome, BurstHub, ExchangeDiagnostics, QueueConfig,
+        QueueConfigError, QueueError, QueueId, QueuePriority, QueueSnapshot, ResponseTimeouts,
         queue_set::{QueueCursor, QueueEntry, QueuePushError, QueueSet, validate_layout},
     },
     wire::{
-        ChecksumPolicy, DecodeEvent, DecodeLimits, Frame, FrameDecoder, FrameKind,
-        MAX_ENCODED_FRAME_SIZE, MAXIMUM_DECODE_BUFFER_CAPACITY, WireError,
+        ChecksumPolicy, DecodeEvent, DecodeLimits, FrameDecoder, MAX_ENCODED_FRAME_SIZE,
+        MAXIMUM_DECODE_BUFFER_CAPACITY, WireError,
     },
 };
 
@@ -62,7 +63,7 @@ type CommandRouter = dyn for<'a> Fn(CommandContext<'a>) -> QueueId + Send + Sync
 /// Cloneable admission policy evaluated before a request occupies queue capacity.
 #[derive(Clone)]
 pub struct CommandPolicy {
-    guard: Arc<CommandGuard>,
+    guard: Option<Arc<CommandGuard>>,
     name: &'static str,
 }
 
@@ -84,7 +85,10 @@ impl Default for CommandPolicy {
 impl CommandPolicy {
     /// Preserves the compatibility behavior and admits every valid request.
     pub fn allow_all() -> Self {
-        Self::custom_named("allow-all", |_| true)
+        Self {
+            guard: None,
+            name: "allow-all",
+        }
     }
 
     /// Admits only commands registered by the library as read-only.
@@ -163,20 +167,20 @@ impl CommandPolicy {
         guard: impl for<'a> Fn(CommandContext<'a>) -> bool + Send + Sync + 'static,
     ) -> Self {
         Self {
-            guard: Arc::new(guard),
+            guard: Some(Arc::new(guard)),
             name,
         }
     }
 
     fn admits(&self, context: CommandContext<'_>) -> bool {
-        (self.guard)(context)
+        self.guard.as_ref().is_none_or(|guard| guard(context))
     }
 }
 
 /// Cloneable command-to-queue routing applied before admission checks.
 #[derive(Clone)]
 pub struct CommandRouting {
-    router: Arc<CommandRouter>,
+    router: Option<Arc<CommandRouter>>,
     name: &'static str,
 }
 
@@ -198,7 +202,10 @@ impl Default for CommandRouting {
 impl CommandRouting {
     /// Preserves the queue supplied by the caller.
     pub fn preserve_requested() -> Self {
-        Self::custom_named("preserve-requested", |context| context.queue)
+        Self {
+            router: None,
+            name: "preserve-requested",
+        }
     }
 
     /// Routes listed commands to one queue and leaves every other request in its selected queue.
@@ -225,13 +232,15 @@ impl CommandRouting {
         router: impl for<'a> Fn(CommandContext<'a>) -> QueueId + Send + Sync + 'static,
     ) -> Self {
         Self {
-            router: Arc::new(router),
+            router: Some(Arc::new(router)),
             name,
         }
     }
 
     fn route(&self, context: CommandContext<'_>) -> QueueId {
-        (self.router)(context)
+        self.router
+            .as_ref()
+            .map_or(context.queue, |route| route(context))
     }
 }
 
@@ -291,6 +300,10 @@ impl RetryPolicy {
 
     /// Verifies that every configured duration fits the runtime clock.
     pub fn validate_runtime(&self) -> Result<(), RetryPolicyError> {
+        self.deadline_from(Instant::now()).map(|_| ())
+    }
+
+    fn deadline_from(&self, now: Instant) -> Result<Instant, RetryPolicyError> {
         self.validate()?;
         if self.response_timeout > MAXIMUM_RETRY_DURATION {
             return Err(RetryPolicyError::ResponseTimeoutLimit);
@@ -301,17 +314,16 @@ impl RetryPolicy {
         if self.retry_delay > MAXIMUM_RETRY_DURATION {
             return Err(RetryPolicyError::RetryDelayLimit);
         }
-        let now = Instant::now();
         if now.checked_add(self.response_timeout).is_none() {
             return Err(RetryPolicyError::ResponseDeadlineOverflow);
         }
-        if now.checked_add(self.total_timeout).is_none() {
-            return Err(RetryPolicyError::DeadlineOverflow);
-        }
+        let deadline = now
+            .checked_add(self.total_timeout)
+            .ok_or(RetryPolicyError::DeadlineOverflow)?;
         if now.checked_add(self.retry_delay).is_none() {
             return Err(RetryPolicyError::RetryDelayOverflow);
         }
-        Ok(())
+        Ok(deadline)
     }
 
     /// Sets retries after an uncertain no-response result.
@@ -523,11 +535,18 @@ pub enum LinkBuildError {
     /// A post-timeout quarantine longer than this would stall the complete queue.
     #[error("late_response_guard exceeds the supported 60-second limit")]
     LateResponseGuard,
+    /// A response phase limit is zero or exceeds the runtime bound.
+    #[error("response phase limits must be positive and no longer than 24 hours")]
+    ResponseTimeouts,
 }
 
 /// Observable queue and link event.
 #[derive(Debug, Clone)]
 pub enum LinkEvent {
+    /// The channel was replaced and the existing queues can continue.
+    ChannelRecovered,
+    /// Detailed timing and decoding data emitted by opt-in diagnostics.
+    ExchangeDiagnosed(Arc<ExchangeDiagnostics>),
     /// A request was accepted by the queue.
     Queued {
         /// Unique request identifier.
@@ -695,6 +714,9 @@ pub enum StartError {
     /// The request cannot be represented by a HART frame.
     #[error(transparent)]
     Operation(#[from] OperationError),
+    /// The builder did not enable arbitrary raw transmit prefixes.
+    #[error("raw transmit prefixes are disabled")]
+    TransmitPrefixDisabled,
     /// A modem or gateway wake sequence is implausibly large.
     #[error("transmit prefix contains {0} bytes and exceeds the supported limit")]
     TransmitPrefix(usize),
@@ -721,12 +743,18 @@ pub enum ExchangeError {
     /// The request did not complete before its end-to-end deadline.
     #[error("request deadline expired")]
     Deadline,
+    /// No callers remain interested in starting another attempt.
+    #[error("request cancelled before another attempt could start")]
+    Cancelled,
     /// An individual attempt received no response.
     #[error("response timeout expired")]
     ResponseTimeout,
     /// Transmission did not finish, so the byte stream cannot be reused safely.
     #[error("request transmission timed out and the channel must be reopened")]
     SendTimeout,
+    /// The channel failed after a potentially state-changing command may have been sent.
+    #[error("device operation outcome is unknown: {0}")]
+    OutcomeUnknown(#[source] ChannelError),
     /// The device continued returning a transient rejection.
     #[error("transient-device retries exhausted; last response code was {0}")]
     Busy(u8),
@@ -748,6 +776,9 @@ pub enum ExchangeError {
     /// Retry or timeout settings are invalid.
     #[error(transparent)]
     RetryPolicy(#[from] RetryPolicyError),
+    /// The builder did not enable arbitrary raw transmit prefixes.
+    #[error("raw transmit prefixes are disabled")]
+    TransmitPrefixDisabled,
     /// A modem or gateway wake sequence is implausibly large.
     #[error("transmit prefix contains {0} bytes and exceeds the supported limit")]
     TransmitPrefix(usize),
@@ -758,15 +789,99 @@ struct Job {
     request: Request,
     transmit_prefix: Vec<u8>,
     policy: RetryPolicy,
+    safety: OperationSafety,
+    submitted_at: Instant,
     deadline: Instant,
-    reply: Option<oneshot::Sender<Result<DeviceReply, ExchangeError>>>,
+    measure_response: bool,
+    write_started: Option<Arc<AtomicBool>>,
+    reply: Option<oneshot::Sender<JobResult>>,
+}
+
+type JobReply = (DeviceReply, Option<Duration>);
+
+type JobResult = Result<JobReply, ExchangeError>;
+
+struct AttemptRequest<'a> {
+    id: u64,
+    request: &'a Request,
+    encoded: &'a [u8],
+    safety: OperationSafety,
+    deadline: Instant,
+    measure: bool,
+}
+
+struct ResponseWindow {
+    sent_at: Instant,
+    deadline: Instant,
+    first_byte_deadline: Instant,
+    frame_deadline: Option<Instant>,
+}
+
+struct EncodedRequest<'a> {
+    bytes: &'a [u8],
+    prefix_len: usize,
 }
 
 /// Cancelable wait for an enqueued request.
-#[derive(Debug)]
 pub struct PendingReply {
     id: u64,
-    receiver: oneshot::Receiver<Result<DeviceReply, ExchangeError>>,
+    queue: QueueId,
+    deadline: Instant,
+    receiver: oneshot::Receiver<JobResult>,
+    control: Arc<PendingControl>,
+    write_started: Option<Arc<AtomicBool>>,
+    settled: bool,
+}
+
+struct PendingControl {
+    queues: Arc<QueueSet<Job>>,
+    counters: Arc<Counters>,
+    events: LinkEvents,
+}
+
+#[derive(Clone)]
+struct LinkEvents {
+    sender: broadcast::Sender<LinkEvent>,
+    subscribed: Arc<AtomicBool>,
+}
+
+impl LinkEvents {
+    fn new(capacity: usize) -> Self {
+        let (sender, _) = broadcast::channel(capacity);
+        Self {
+            sender,
+            subscribed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<LinkEvent> {
+        self.subscribed.store(true, Ordering::Release);
+        self.sender.subscribe()
+    }
+
+    fn send(&self, event: LinkEvent) {
+        if self.subscribed.load(Ordering::Acquire) {
+            let _ = self.sender.send(event);
+        }
+    }
+
+    fn receiver_count(&self) -> usize {
+        if self.subscribed.load(Ordering::Acquire) {
+            self.sender.receiver_count()
+        } else {
+            0
+        }
+    }
+}
+
+impl fmt::Debug for PendingReply {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PendingReply")
+            .field("id", &self.id)
+            .field("deadline", &self.deadline)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PendingReply {
@@ -777,9 +892,67 @@ impl PendingReply {
 
     /// Waits for the result. Dropping this value cancels the caller's interest.
     pub async fn wait(self) -> Result<DeviceReply, ExchangeError> {
-        self.receiver
-            .await
-            .map_err(|_| ExchangeError::RunnerStopped)?
+        self.wait_with_timing().await.map(|(reply, _)| reply)
+    }
+
+    pub(super) async fn wait_with_timing(mut self) -> JobResult {
+        let received = timeout_at(self.deadline, &mut self.receiver).await;
+        self.settled = true;
+        if let Ok(result) = received {
+            result.map_err(|_| {
+                self.unknown_outcome(ChannelError::Closed)
+                    .unwrap_or(ExchangeError::RunnerStopped)
+            })?
+        } else {
+            self.receiver.close();
+            self.remove_queued(Some(&ExchangeError::Deadline));
+            self.control.queues.wake_runner();
+            Err(self
+                .unknown_outcome(ChannelError::Timeout("request"))
+                .unwrap_or(ExchangeError::Deadline))
+        }
+    }
+
+    fn unknown_outcome(&self, cause: ChannelError) -> Option<ExchangeError> {
+        self.write_started
+            .as_ref()
+            .filter(|started| started.load(Ordering::Acquire))
+            .map(|_| ExchangeError::OutcomeUnknown(cause))
+    }
+
+    fn remove_queued(&self, error: Option<&ExchangeError>) {
+        if self
+            .control
+            .queues
+            .remove(self.queue, |entry| entry.item().id == self.id)
+            .is_some()
+        {
+            if let Some(error) = error {
+                self.control.counters.failed.fetch_add(1, Ordering::Relaxed);
+                self.control.events.send(LinkEvent::Failed {
+                    id: self.id,
+                    reason: error_reason(error),
+                });
+            } else {
+                self.control
+                    .counters
+                    .cancelled
+                    .fetch_add(1, Ordering::Relaxed);
+                self.control
+                    .events
+                    .send(LinkEvent::Cancelled { id: self.id });
+            }
+        }
+    }
+}
+
+impl Drop for PendingReply {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.receiver.close();
+            self.remove_queued(None);
+            self.control.queues.wake_runner();
+        }
     }
 }
 
@@ -798,12 +971,14 @@ impl Drop for ClientLifetime {
 pub struct LinkClient {
     queues: Arc<QueueSet<Job>>,
     _lifetime: Arc<ClientLifetime>,
-    events: broadcast::Sender<LinkEvent>,
+    events: LinkEvents,
     counters: Arc<Counters>,
+    pending_control: Arc<PendingControl>,
     default_queue: QueueId,
     default_retry: RetryPolicy,
     command_policy: CommandPolicy,
     command_routing: CommandRouting,
+    allow_transmit_prefix: bool,
 }
 
 impl fmt::Debug for LinkClient {
@@ -891,6 +1066,9 @@ impl LinkClient {
     }
 
     /// Enqueues a request with bytes transmitted immediately before its HART frame.
+    ///
+    /// Prefixes other than all-`0xff` preambles require explicit opt-in via
+    /// [`LinkBuilder::allow_raw_transmit_prefix`].
     pub async fn start_with_prefix(
         &self,
         request: Request,
@@ -898,17 +1076,34 @@ impl LinkClient {
         queue: QueueId,
         policy: RetryPolicy,
     ) -> Result<PendingReply, StartError> {
-        let queue = self.resolve_queue(&request, queue)?;
-        let (job, receiver) = self.make_job(request, transmit_prefix, queue, policy)?;
+        self.enqueue(request, transmit_prefix, queue, policy, false)
+            .await
+    }
+
+    async fn enqueue(
+        &self,
+        request: Request,
+        transmit_prefix: Vec<u8>,
+        queue: QueueId,
+        policy: RetryPolicy,
+        measure_response: bool,
+    ) -> Result<PendingReply, StartError> {
+        let declared = catalog_safety(&request);
+        let safety = resolved_safety(declared, request.retry_safety);
+        let queue = self.resolve_queue(&request, queue, declared, safety)?;
+        let (mut job, receiver) =
+            self.make_job(request, transmit_prefix, queue, policy, declared, safety)?;
+        job.measure_response = measure_response;
         let id = job.id;
         let command = job.request.command;
         let deadline = job.deadline;
+        let write_started = job.write_started.clone();
         self.queues
             .push(queue, job, deadline)
             .await
             .map_err(map_queue_push_error)?;
-        let _ = self.events.send(LinkEvent::Queued { id, command, queue });
-        Ok(PendingReply { id, receiver })
+        self.events.send(LinkEvent::Queued { id, command, queue });
+        Ok(self.pending_reply(id, queue, deadline, receiver, write_started))
     }
 
     /// Attempts to enqueue without waiting for queue capacity.
@@ -918,15 +1113,39 @@ impl LinkClient {
         queue: QueueId,
         policy: RetryPolicy,
     ) -> Result<PendingReply, StartError> {
-        let queue = self.resolve_queue(&request, queue)?;
-        let (job, receiver) = self.make_job(request, Vec::new(), queue, policy)?;
+        let declared = catalog_safety(&request);
+        let safety = resolved_safety(declared, request.retry_safety);
+        let queue = self.resolve_queue(&request, queue, declared, safety)?;
+        let (job, receiver) =
+            self.make_job(request, Vec::new(), queue, policy, declared, safety)?;
         let id = job.id;
         let command = job.request.command;
+        let deadline = job.deadline;
+        let write_started = job.write_started.clone();
         self.queues
             .try_push(queue, job)
             .map_err(map_queue_push_error)?;
-        let _ = self.events.send(LinkEvent::Queued { id, command, queue });
-        Ok(PendingReply { id, receiver })
+        self.events.send(LinkEvent::Queued { id, command, queue });
+        Ok(self.pending_reply(id, queue, deadline, receiver, write_started))
+    }
+
+    fn pending_reply(
+        &self,
+        id: u64,
+        queue: QueueId,
+        deadline: Instant,
+        receiver: oneshot::Receiver<JobResult>,
+        write_started: Option<Arc<AtomicBool>>,
+    ) -> PendingReply {
+        PendingReply {
+            id,
+            queue,
+            deadline,
+            receiver,
+            control: Arc::clone(&self.pending_control),
+            write_started,
+            settled: false,
+        }
     }
 
     /// Attempts to enqueue immediately using the configured defaults.
@@ -942,6 +1161,19 @@ impl LinkClient {
         policy: RetryPolicy,
     ) -> Result<DeviceReply, ExchangeError> {
         self.request_with_prefix(request, Vec::new(), queue, policy)
+            .await
+    }
+
+    pub(super) async fn request_with_timing(
+        &self,
+        request: Request,
+        queue: QueueId,
+        policy: RetryPolicy,
+    ) -> JobResult {
+        self.enqueue(request, Vec::new(), queue, policy, true)
+            .await
+            .map_err(start_to_exchange_error)?
+            .wait_with_timing()
             .await
     }
 
@@ -1061,18 +1293,20 @@ impl LinkClient {
         transmit_prefix: Vec<u8>,
         queue: QueueId,
         policy: RetryPolicy,
-    ) -> Result<(Job, oneshot::Receiver<Result<DeviceReply, ExchangeError>>), StartError> {
-        policy.validate_runtime()?;
+        declared: Option<OperationSafety>,
+        safety: OperationSafety,
+    ) -> Result<(Job, oneshot::Receiver<JobResult>), StartError> {
+        let submitted_at = Instant::now();
+        let deadline = policy.deadline_from(submitted_at)?;
         request.validate()?;
-        let safety = resolved_safety(&request);
         if !self.command_policy.admits(CommandContext {
             request: &request,
             safety,
-            catalog_safety: catalog_safety(&request),
+            catalog_safety: declared,
             queue,
         }) {
             self.counters.denied.fetch_add(1, Ordering::Relaxed);
-            let _ = self.events.send(LinkEvent::Denied {
+            self.events.send(LinkEvent::Denied {
                 command: request.command.get(),
                 safety,
                 queue,
@@ -1086,14 +1320,20 @@ impl LinkClient {
         if transmit_prefix.len() > MAXIMUM_TRANSMIT_PREFIX {
             return Err(StartError::TransmitPrefix(transmit_prefix.len()));
         }
+        let is_raw_prefix = transmit_prefix.iter().any(|&byte| byte != 0xff);
+        if !self.allow_transmit_prefix && is_raw_prefix {
+            return Err(StartError::TransmitPrefixDisabled);
+        }
+        let safety = if is_raw_prefix {
+            OperationSafety::Action
+        } else {
+            safety
+        };
         let id = self
             .counters
             .next_id
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_add(1);
-        let deadline = Instant::now()
-            .checked_add(policy.total_timeout)
-            .ok_or(RetryPolicyError::DeadlineOverflow)?;
         let (reply, receiver) = oneshot::channel();
         Ok((
             Job {
@@ -1101,24 +1341,35 @@ impl LinkClient {
                 request,
                 transmit_prefix,
                 policy,
+                safety,
+                submitted_at,
                 deadline,
+                measure_response: false,
+                write_started: (safety != OperationSafety::ReadOnly)
+                    .then(|| Arc::new(AtomicBool::new(false))),
                 reply: Some(reply),
             },
             receiver,
         ))
     }
 
-    fn resolve_queue(&self, request: &Request, requested: QueueId) -> Result<QueueId, StartError> {
+    fn resolve_queue(
+        &self,
+        request: &Request,
+        requested: QueueId,
+        declared: Option<OperationSafety>,
+        safety: OperationSafety,
+    ) -> Result<QueueId, StartError> {
         if !self.queues.contains(requested) {
             return Err(StartError::UnknownQueue(requested));
         }
         let queue = self.command_routing.route(CommandContext {
             request,
-            safety: resolved_safety(request),
-            catalog_safety: catalog_safety(request),
+            safety,
+            catalog_safety: declared,
             queue: requested,
         });
-        if !self.queues.contains(queue) {
+        if queue != requested && !self.queues.contains(queue) {
             return Err(StartError::UnknownQueue(queue));
         }
         Ok(queue)
@@ -1150,6 +1401,7 @@ fn start_to_exchange_error(error: StartError) -> ExchangeError {
         StartError::RetryPolicy(error) => ExchangeError::RetryPolicy(error),
         StartError::Operation(error) => ExchangeError::Operation(error),
         StartError::TransmitPrefix(length) => ExchangeError::TransmitPrefix(length),
+        StartError::TransmitPrefixDisabled => ExchangeError::TransmitPrefixDisabled,
         StartError::Closed | StartError::Full => ExchangeError::RunnerStopped,
     }
 }
@@ -1249,17 +1501,22 @@ impl QueueClient {
 }
 
 /// Sole owner of the physical channel and link decoder.
-pub struct LinkRunner<C> {
+pub struct LinkRunner<C: ByteChannel> {
     channel: C,
     queues: Arc<QueueSet<Job>>,
-    events: broadcast::Sender<LinkEvent>,
+    events: LinkEvents,
     counters: Arc<Counters>,
     decoder: FrameDecoder,
+    decoded_events: Vec<DecodeEvent>,
+    transmit_buffer: Vec<u8>,
     read_buffer: Vec<u8>,
     burst_hub: Option<BurstHub>,
     channel_usable: bool,
     maximum_coalesced: usize,
     late_response_guard: Duration,
+    late_response_pending: bool,
+    response_timeouts: Option<ResponseTimeouts>,
+    diagnostics: bool,
 }
 
 /// Fluent construction of a queue, runner, defaults, and optional Burst router.
@@ -1273,6 +1530,9 @@ pub struct LinkBuilder<C> {
     default_retry: RetryPolicy,
     burst_hub: Option<BurstHub>,
     late_response_guard: Duration,
+    response_timeouts: Option<ResponseTimeouts>,
+    diagnostics: bool,
+    allow_transmit_prefix: bool,
     command_policy: CommandPolicy,
     command_routing: CommandRouting,
 }
@@ -1284,6 +1544,9 @@ struct LinkRuntimeOptions {
     default_queue: QueueId,
     default_retry: RetryPolicy,
     late_response_guard: Duration,
+    response_timeouts: Option<ResponseTimeouts>,
+    diagnostics: bool,
+    allow_transmit_prefix: bool,
     command_policy: CommandPolicy,
     command_routing: CommandRouting,
 }
@@ -1300,6 +1563,9 @@ impl Default for LinkRuntimeOptions {
             default_queue: QueueId::DEFAULT,
             default_retry: RetryPolicy::default(),
             late_response_guard: DEFAULT_LATE_RESPONSE_GUARD,
+            response_timeouts: None,
+            diagnostics: false,
+            allow_transmit_prefix: false,
             command_policy: CommandPolicy::allow_all(),
             command_routing: CommandRouting::preserve_requested(),
         }
@@ -1319,6 +1585,9 @@ impl<C: ByteChannel> LinkBuilder<C> {
             default_retry: RetryPolicy::default(),
             burst_hub: None,
             late_response_guard: DEFAULT_LATE_RESPONSE_GUARD,
+            response_timeouts: None,
+            diagnostics: false,
+            allow_transmit_prefix: false,
             command_policy: CommandPolicy::default(),
             command_routing: CommandRouting::default(),
         }
@@ -1393,9 +1662,32 @@ impl<C: ByteChannel> LinkBuilder<C> {
         self
     }
 
-    /// Sets the input-drain period after a response timeout; zero disables the guard.
+    /// Sets the input-drain period before starting another job after any response timeout.
+    /// Zero disables the guard. On wired HART a late reply beyond this window may be ambiguous.
     pub const fn late_response_guard(mut self, late_response_guard: Duration) -> Self {
         self.late_response_guard = late_response_guard;
+        self
+    }
+
+    /// Configures independent first-byte and partial-frame limits for every attempt.
+    pub const fn response_timeouts(mut self, timeouts: ResponseTimeouts) -> Self {
+        self.response_timeouts = Some(timeouts);
+        self
+    }
+
+    /// Emits one structured, payload-free diagnostic event per scheduled exchange.
+    pub const fn exchange_diagnostics(mut self, enabled: bool) -> Self {
+        self.diagnostics = enabled;
+        self
+    }
+
+    /// Allows callers to send arbitrary raw bytes ahead of the admitted HART frame.
+    ///
+    /// Off by default. An all-`0xff` preamble prefix is always allowed.
+    /// Raw prefixes are not covered by command admission policies. Enable this
+    /// only when all callers and discovery profiles using this link are trusted.
+    pub const fn allow_raw_transmit_prefix(mut self, enabled: bool) -> Self {
+        self.allow_transmit_prefix = enabled;
         self
     }
 
@@ -1412,6 +1704,13 @@ impl<C: ByteChannel> LinkBuilder<C> {
         if self.late_response_guard > MAXIMUM_LATE_RESPONSE_GUARD {
             return Err(LinkBuildError::LateResponseGuard);
         }
+        if self.response_timeouts.is_some_and(|limits| {
+            [limits.first_byte, limits.frame_completion]
+                .into_iter()
+                .any(|value| value.is_zero() || value > MAXIMUM_RETRY_DURATION)
+        }) {
+            return Err(LinkBuildError::ResponseTimeouts);
+        }
         let queue_layout = self.queue_layout.unwrap_or_else(|| {
             vec![
                 QueueConfig::weighted(QueueId::DEFAULT, self.config.queue_capacity, 1)
@@ -1426,12 +1725,24 @@ impl<C: ByteChannel> LinkBuilder<C> {
             default_queue: self.default_queue,
             default_retry: self.default_retry,
             late_response_guard: self.late_response_guard,
+            response_timeouts: self.response_timeouts,
+            diagnostics: self.diagnostics,
+            allow_transmit_prefix: self.allow_transmit_prefix,
             command_policy: self.command_policy,
             command_routing: self.command_routing,
         };
         let (client, mut runner) = build_link(self.channel, self.config, options);
         runner.burst_hub = self.burst_hub;
         Ok((client, runner))
+    }
+}
+
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send>
+    LinkBuilder<crate::channel::StreamChannel<S>>
+{
+    /// Builds a link from an existing asynchronous byte stream.
+    pub fn from_stream(stream: S) -> Self {
+        Self::new(crate::channel::StreamChannel::new(stream))
     }
 }
 
@@ -1498,7 +1809,7 @@ fn build_link<C: ByteChannel>(
     config: LinkConfig,
     options: LinkRuntimeOptions,
 ) -> (LinkClient, LinkRunner<C>) {
-    let (events, _) = broadcast::channel(options.event_capacity);
+    let events = LinkEvents::new(options.event_capacity);
     let counters = Arc::new(Counters::default());
     let queues = Arc::new(QueueSet::new(&options.queue_layout));
     let lifetime = Arc::new(ClientLifetime {
@@ -1509,10 +1820,16 @@ fn build_link<C: ByteChannel>(
         _lifetime: lifetime,
         events: events.clone(),
         counters: counters.clone(),
+        pending_control: Arc::new(PendingControl {
+            queues: Arc::clone(&queues),
+            counters: Arc::clone(&counters),
+            events: events.clone(),
+        }),
         default_queue: options.default_queue,
         default_retry: options.default_retry,
         command_policy: options.command_policy,
         command_routing: options.command_routing,
+        allow_transmit_prefix: options.allow_transmit_prefix,
     };
     let runner = LinkRunner {
         channel,
@@ -1520,11 +1837,16 @@ fn build_link<C: ByteChannel>(
         events,
         counters,
         decoder: FrameDecoder::new(config.decoder),
+        decoded_events: Vec::new(),
+        transmit_buffer: Vec::new(),
         read_buffer: vec![0; config.read_buffer_size],
         burst_hub: None,
         channel_usable: true,
         maximum_coalesced: options.maximum_coalesced,
         late_response_guard: options.late_response_guard,
+        late_response_pending: false,
+        response_timeouts: options.response_timeouts,
+        diagnostics: options.diagnostics,
     };
     (client, runner)
 }
@@ -1540,12 +1862,8 @@ impl<C: ByteChannel> LinkRunner<C> {
     pub async fn run(mut self) {
         let mut cursor = QueueCursor::new();
         while let Some((queue, entry)) = self.next_job(&mut cursor).await {
-            let mut job = self.queues.finish_entry(queue, entry);
-            if job.reply.as_ref().is_none_or(oneshot::Sender::is_closed) {
-                self.mark_cancelled(job.id);
-                continue;
-            }
-            let Some(reply) = job.reply.take() else {
+            let mut job = entry.into_item();
+            let Some(reply) = job.reply.take().filter(|reply| !reply.is_closed()) else {
                 self.mark_cancelled(job.id);
                 continue;
             };
@@ -1555,23 +1873,40 @@ impl<C: ByteChannel> LinkRunner<C> {
                 continue;
             }
             let followers = self.take_coalescible_followers(queue, &job);
-            self.counters.started.fetch_add(1, Ordering::Relaxed);
-            let _ = self.events.send(LinkEvent::Started {
-                id: job.id,
-                command: job.request.command,
-            });
-            match self.exchange(&job).await {
+            self.mark_started(&job);
+            let started = (self.diagnostics && self.events.receiver_count() > 0).then(Instant::now);
+            let mut attempts = started.map(|_| Vec::new());
+            let result = self.exchange(&job, &reply, &followers, &mut attempts).await;
+            if let Some((started, attempts)) = started
+                .zip(attempts)
+                .filter(|_| self.events.receiver_count() > 0)
+            {
+                self.events.send(LinkEvent::ExchangeDiagnosed(Arc::new(
+                    ExchangeDiagnostics {
+                        id: job.id,
+                        queue,
+                        address: job.request.address,
+                        command: job.request.command,
+                        queue_elapsed: started.duration_since(job.submitted_at),
+                        exchange_elapsed: started.elapsed(),
+                        attempts,
+                        failure: result.as_ref().err().map(error_reason),
+                    },
+                )));
+            }
+            match result {
                 Ok(value) => {
+                    if !followers.is_empty() {
+                        self.complete_followers(followers, &value);
+                    }
                     if reply.is_closed() {
                         self.mark_cancelled(job.id);
                     } else {
                         self.mark_completed(job.id);
-                        let _ = reply.send(Ok(value.clone()));
+                        let _ = reply.send(Ok(value));
                     }
-                    self.complete_followers(queue, followers, &value);
                 }
                 Err(error) => {
-                    let timed_out = matches!(error, ExchangeError::ResponseTimeout);
                     self.requeue_followers(queue, followers);
                     if reply.is_closed() {
                         self.mark_cancelled(job.id);
@@ -1579,20 +1914,40 @@ impl<C: ByteChannel> LinkRunner<C> {
                         self.mark_failed(job.id, &error);
                         let _ = reply.send(Err(error));
                     }
-                    if timed_out && self.channel_usable {
-                        self.drain_late_responses().await;
-                    }
                 }
             }
-            if !self.channel_usable {
-                break;
-            }
         }
-        self.fail_pending_jobs();
     }
 
     async fn next_job(&mut self, cursor: &mut QueueCursor) -> Option<(QueueId, QueueEntry<Job>)> {
         loop {
+            if self.late_response_pending && self.channel_usable {
+                self.drain_late_responses().await;
+                self.decoder.clear();
+                self.late_response_pending = false;
+            }
+            if !self.channel_usable {
+                if self.queues.input_closed() && self.queues.pending_total() == 0 {
+                    return None;
+                }
+                match recover_channel(&mut self.channel, &self.queues).await? {
+                    Ok(true) => {
+                        self.decoder.clear();
+                        // The serial device can still deliver bytes from the old exchange.
+                        self.channel_usable = true;
+                        self.late_response_pending = true;
+                        self.events.send(LinkEvent::ChannelRecovered);
+                        continue;
+                    }
+                    Ok(false) => return None,
+                    Err(_) => {
+                        self.events.send(LinkEvent::ChannelStopped {
+                            reason: "channel recovery failed",
+                        });
+                        return None;
+                    }
+                }
+            }
             let notified = self.queues.notified();
             if let Some(job) = self.queues.pop_scheduled(cursor) {
                 return Some(job);
@@ -1604,16 +1959,18 @@ impl<C: ByteChannel> LinkRunner<C> {
                 () = notified => None,
                 value = self.channel.receive(&mut self.read_buffer) => Some(value),
             };
-            if let Some(result) = input
-                && !self.process_idle_input(&result)
-            {
-                return None;
+            if let Some(result) = input {
+                if matches!(&result, Err(error) if is_receive_timeout(error)) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                } else if !self.process_idle_input(&result) {
+                    self.channel_usable = false;
+                }
             }
         }
     }
 
     fn take_coalescible_followers(&mut self, queue: QueueId, leader: &Job) -> Vec<QueueEntry<Job>> {
-        if resolved_safety(&leader.request) != OperationSafety::ReadOnly
+        if leader.safety != OperationSafety::ReadOnly
             || !leader.transmit_prefix.is_empty()
             || self.maximum_coalesced == 0
         {
@@ -1631,11 +1988,17 @@ impl<C: ByteChannel> LinkRunner<C> {
                     .as_ref()
                     .is_none_or(oneshot::Sender::is_closed)
                 {
-                    let candidate = self.queues.finish_entry(queue, candidate);
+                    let candidate = candidate.into_item();
                     self.mark_cancelled(candidate.id);
+                } else if Instant::now() >= candidate.item().deadline {
+                    let mut candidate = candidate.into_item();
+                    self.mark_failed(candidate.id, &ExchangeError::Deadline);
+                    if let Some(reply) = candidate.reply.take() {
+                        let _ = reply.send(Err(ExchangeError::Deadline));
+                    }
                 } else {
                     self.counters.coalesced.fetch_add(1, Ordering::Relaxed);
-                    let _ = self.events.send(LinkEvent::Coalesced {
+                    self.events.send(LinkEvent::Coalesced {
                         id: candidate.item().id,
                         leader_id: leader.id,
                     });
@@ -1649,14 +2012,9 @@ impl<C: ByteChannel> LinkRunner<C> {
         followers
     }
 
-    fn complete_followers(
-        &self,
-        queue: QueueId,
-        followers: Vec<QueueEntry<Job>>,
-        value: &DeviceReply,
-    ) {
+    fn complete_followers(&self, followers: Vec<QueueEntry<Job>>, value: &JobReply) {
         for follower in followers {
-            let mut follower = self.queues.finish_entry(queue, follower);
+            let mut follower = follower.into_item();
             let Some(reply) = follower.reply.take() else {
                 self.mark_cancelled(follower.id);
                 continue;
@@ -1683,7 +2041,7 @@ impl<C: ByteChannel> LinkRunner<C> {
         self.queues.close_runner();
         for snapshot in self.queues.snapshots() {
             while let Some(entry) = self.queues.pop_from(snapshot.id) {
-                let mut job = self.queues.finish_entry(snapshot.id, entry);
+                let mut job = entry.into_item();
                 fail_stopped_job(self, &mut job);
             }
         }
@@ -1692,47 +2050,57 @@ impl<C: ByteChannel> LinkRunner<C> {
     fn process_idle_input(&mut self, result: &Result<usize, ChannelError>) -> bool {
         let read = match result {
             Ok(read) if *read > 0 && *read <= self.read_buffer.len() => *read,
-            Err(error) if is_receive_timeout(error) => return true,
             Ok(0) | Err(ChannelError::Closed) => {
-                let _ = self.events.send(LinkEvent::ChannelStopped {
+                self.events.send(LinkEvent::ChannelStopped {
                     reason: "channel closed",
                 });
                 return false;
             }
             Ok(_) => {
-                let _ = self.events.send(LinkEvent::ChannelStopped {
+                self.events.send(LinkEvent::ChannelStopped {
                     reason: "invalid receive length",
                 });
                 return false;
             }
             Err(_) => {
-                let _ = self.events.send(LinkEvent::ChannelStopped {
+                self.events.send(LinkEvent::ChannelStopped {
                     reason: "channel error",
                 });
                 return false;
             }
         };
-        for event in self.decoder.push(&self.read_buffer[..read]) {
-            match event {
-                DecodeEvent::Rejected(error) => {
-                    let _ = self.events.send(LinkEvent::IdleRejectedFrame { error });
-                }
-                DecodeEvent::Frame(frame) => {
-                    let Ok(reply) = DeviceReply::from_frame(frame) else {
-                        continue;
-                    };
+        let mut events = core::mem::take(&mut self.decoded_events);
+        self.decoder
+            .push_into(&self.read_buffer[..read], &mut events);
+        for event in events.drain(..) {
+            self.dispatch_idle_event(event);
+        }
+        self.decoded_events = events;
+        true
+    }
+
+    fn dispatch_idle_event(&self, event: DecodeEvent) {
+        match event {
+            DecodeEvent::Rejected(error) => {
+                self.events.send(LinkEvent::IdleRejectedFrame { error });
+            }
+            DecodeEvent::Frame(frame) => {
+                if let Ok(reply) = DeviceReply::from_frame(frame) {
                     if reply.burst {
-                        if let Some(hub) = &self.burst_hub {
-                            hub.publish(reply.clone());
-                        }
-                        let _ = self.events.send(LinkEvent::Unsolicited(reply));
+                        self.publish_burst(reply);
                     } else {
-                        let _ = self.events.send(LinkEvent::LateResponse(reply));
+                        self.events.send(LinkEvent::LateResponse(reply));
                     }
                 }
             }
         }
-        true
+    }
+
+    fn publish_burst(&self, reply: DeviceReply) {
+        if let Some(hub) = &self.burst_hub {
+            hub.publish(reply.clone());
+        }
+        self.events.send(LinkEvent::Unsolicited(reply));
     }
 
     async fn drain_late_responses(&mut self) {
@@ -1742,9 +2110,15 @@ impl<C: ByteChannel> LinkRunner<C> {
         let Some(deadline) = Instant::now().checked_add(self.late_response_guard) else {
             return;
         };
-        loop {
+        while Instant::now() < deadline {
             match timeout_at(deadline, self.channel.receive(&mut self.read_buffer)).await {
                 Err(_) => return,
+                Ok(Err(error)) if is_receive_timeout(&error) => {
+                    tokio::time::sleep_until(
+                        deadline.min(Instant::now() + Duration::from_millis(1)),
+                    )
+                    .await;
+                }
                 Ok(result) if self.process_idle_input(&result) => {}
                 Ok(_) => {
                     self.channel_usable = false;
@@ -1754,21 +2128,45 @@ impl<C: ByteChannel> LinkRunner<C> {
         }
     }
 
-    async fn exchange(&mut self, job: &Job) -> Result<DeviceReply, ExchangeError> {
-        if Instant::now() >= job.deadline {
-            return Err(ExchangeError::Deadline);
-        }
-        let frame = job.request.to_frame()?;
-        let frame_bytes = frame.encode()?;
-        let encoded = if job.transmit_prefix.is_empty() {
-            frame_bytes
+    async fn exchange(
+        &mut self,
+        job: &Job,
+        waiter: &oneshot::Sender<JobResult>,
+        followers: &[QueueEntry<Job>],
+        attempts: &mut Option<Vec<AttemptDiagnostics>>,
+    ) -> JobResult {
+        let mut bytes = core::mem::take(&mut self.transmit_buffer);
+        bytes.clear();
+        bytes.extend_from_slice(&job.transmit_prefix);
+        let result = if let Err(error) = job.request.append_encoded(&mut bytes) {
+            Err(error.into())
         } else {
-            let mut bytes = Vec::with_capacity(job.transmit_prefix.len() + frame_bytes.len());
-            bytes.extend_from_slice(&job.transmit_prefix);
-            bytes.extend_from_slice(&frame_bytes);
-            bytes
+            self.exchange_attempts(
+                job,
+                waiter,
+                followers,
+                attempts,
+                EncodedRequest {
+                    bytes: &bytes,
+                    prefix_len: job.transmit_prefix.len(),
+                },
+            )
+            .await
         };
-        let safety = resolved_safety(&job.request);
+        self.transmit_buffer = bytes;
+        result
+    }
+
+    async fn exchange_attempts(
+        &mut self,
+        job: &Job,
+        waiter: &oneshot::Sender<JobResult>,
+        followers: &[QueueEntry<Job>],
+        attempts: &mut Option<Vec<AttemptDiagnostics>>,
+        encoded: EncodedRequest<'_>,
+    ) -> JobResult {
+        let safety = job.safety;
+        let measure = attempts.is_some() || response_timing_requested(job, followers);
         let transport_limit = if safety == OperationSafety::Action {
             0
         } else {
@@ -1778,170 +2176,352 @@ impl<C: ByteChannel> LinkRunner<C> {
         let mut transport_retries = 0_u8;
         let mut busy_retries = 0_u8;
         let mut delayed_response_polls = 0_u8;
+        let mut retry = None;
         loop {
-            let exchange_deadline = Instant::now()
-                .checked_add(job.policy.response_timeout)
-                .unwrap_or(job.deadline)
-                .min(job.deadline);
-            let attempt = self
-                .exchange_once(job.id, &frame, &encoded, exchange_deadline)
-                .await;
+            let now = Instant::now();
+            if now >= job.deadline {
+                return Err(ExchangeError::Deadline);
+            }
+            if !has_waiters(waiter, followers) {
+                return Err(ExchangeError::Cancelled);
+            }
+            let exchange_deadline = capped_deadline(now, job.policy.response_timeout, job.deadline);
+            let prefix = if retry.is_none() {
+                0
+            } else {
+                encoded.prefix_len
+            };
+            let meta = AttemptRequest {
+                id: job.id,
+                request: &job.request,
+                encoded: &encoded.bytes[prefix..],
+                safety,
+                deadline: exchange_deadline,
+                measure,
+            };
+            let mut diagnostic = AttemptDiagnostics::new(retry);
+            if let Some(started) = &job.write_started {
+                started.store(true, Ordering::Release);
+                if Instant::now() >= job.deadline {
+                    return Err(ExchangeError::Deadline);
+                }
+            }
+            let attempt = self.exchange_once(meta, &mut diagnostic).await;
+            let response_elapsed = diagnostic
+                .send_elapsed
+                .zip(diagnostic.response_elapsed)
+                .map(|(send, response)| send.saturating_add(response));
+            if let Some(attempts) = attempts {
+                attempts.push(diagnostic);
+            }
+            if matches!(attempt, Err(ExchangeError::ResponseTimeout)) {
+                self.late_response_pending = true;
+                self.decoder.clear();
+            }
             match attempt {
                 Ok(reply) if reply.response_code == 32 => {
                     if busy_retries >= job.policy.busy_retries {
                         return Err(ExchangeError::Busy(reply.response_code));
                     }
                     busy_retries = busy_retries.saturating_add(1);
+                    retry = Some(RetryCause::Busy);
                     attempt_number = attempt_number.saturating_add(1);
-                    let _ = self.events.send(LinkEvent::Retrying {
-                        id: job.id,
-                        attempt: attempt_number,
-                        cause: RetryCause::Busy,
-                    });
-                    wait_before_retry(job.policy.retry_delay, job.deadline).await?;
+                    self.emit_retry(job.id, attempt_number, RetryCause::Busy);
+                    self.wait_before_retry(job, waiter, followers).await?;
                 }
                 Ok(reply) if matches!(reply.response_code, 33 | 34) => {
                     if delayed_response_polls >= job.policy.delayed_response_polls {
                         return Err(ExchangeError::DelayedResponse(reply.response_code));
                     }
                     delayed_response_polls = delayed_response_polls.saturating_add(1);
+                    retry = Some(RetryCause::DelayedResponse);
                     attempt_number = attempt_number.saturating_add(1);
-                    let _ = self.events.send(LinkEvent::Retrying {
-                        id: job.id,
-                        attempt: attempt_number,
-                        cause: RetryCause::DelayedResponse,
-                    });
-                    wait_before_retry(job.policy.retry_delay, job.deadline).await?;
+                    self.emit_retry(job.id, attempt_number, RetryCause::DelayedResponse);
+                    self.wait_before_retry(job, waiter, followers).await?;
                 }
-                Ok(reply) => return Ok(reply),
+                Ok(reply) => return Ok((reply, response_elapsed)),
                 Err(error)
                     if is_retryable_transport_error(&error)
                         && transport_retries < transport_limit =>
                 {
                     transport_retries = transport_retries.saturating_add(1);
+                    retry = Some(RetryCause::Transport);
                     attempt_number = attempt_number.saturating_add(1);
-                    let _ = self.events.send(LinkEvent::Retrying {
-                        id: job.id,
-                        attempt: attempt_number,
-                        cause: RetryCause::Transport,
-                    });
+                    self.emit_retry(job.id, attempt_number, RetryCause::Transport);
+                }
+                Err(ExchangeError::ResponseTimeout) if safety != OperationSafety::ReadOnly => {
+                    return Err(ExchangeError::OutcomeUnknown(ChannelError::Timeout(
+                        "response",
+                    )));
                 }
                 Err(error) => return Err(error),
             }
-            if Instant::now() >= job.deadline {
-                return Err(ExchangeError::Deadline);
+        }
+    }
+
+    fn emit_retry(&self, id: u64, attempt: u8, cause: RetryCause) {
+        self.events.send(LinkEvent::Retrying { id, attempt, cause });
+    }
+
+    async fn wait_before_retry(
+        &self,
+        job: &Job,
+        waiter: &oneshot::Sender<JobResult>,
+        followers: &[QueueEntry<Job>],
+    ) -> Result<(), ExchangeError> {
+        let Some(wake) = Instant::now().checked_add(job.policy.retry_delay) else {
+            return Err(ExchangeError::Deadline);
+        };
+        if wake >= job.deadline {
+            return Err(ExchangeError::Deadline);
+        }
+        loop {
+            let notified = self.queues.notified();
+            if !has_waiters(waiter, followers) {
+                return Err(ExchangeError::Cancelled);
+            }
+            tokio::select! {
+                () = tokio::time::sleep_until(wake) => return Ok(()),
+                () = notified => {}
             }
         }
     }
 
     async fn exchange_once(
         &mut self,
-        id: u64,
-        request_frame: &Frame,
-        encoded: &[u8],
-        deadline: Instant,
+        request: AttemptRequest<'_>,
+        diagnostic: &mut AttemptDiagnostics,
     ) -> Result<DeviceReply, ExchangeError> {
+        let AttemptRequest {
+            id: _,
+            request: _,
+            encoded,
+            deadline,
+            safety,
+            measure,
+        } = request;
+        let send_started = measure.then(Instant::now);
         match timeout_at(deadline, self.channel.send(encoded)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 self.channel_usable = false;
-                return Err(error.into());
+                return Err(interrupted_exchange(safety, error));
             }
             Err(_) => {
                 self.channel_usable = false;
-                return Err(ExchangeError::SendTimeout);
+                return Err(if safety == OperationSafety::ReadOnly {
+                    ExchangeError::SendTimeout
+                } else {
+                    ExchangeError::OutcomeUnknown(ChannelError::Timeout("send"))
+                });
             }
         }
+        let sent_at = if measure || self.response_timeouts.is_some() {
+            Instant::now()
+        } else {
+            deadline
+        };
+        diagnostic.send_elapsed = send_started.map(|started| sent_at.duration_since(started));
+        let first_byte_deadline = self.response_timeouts.map_or(deadline, |limits| {
+            capped_deadline(sent_at, limits.first_byte, deadline)
+        });
+        self.receive_reply(
+            request,
+            ResponseWindow {
+                sent_at,
+                deadline,
+                first_byte_deadline,
+                frame_deadline: None,
+            },
+            diagnostic,
+        )
+        .await
+    }
+
+    async fn receive_reply(
+        &mut self,
+        request: AttemptRequest<'_>,
+        mut window: ResponseWindow,
+        diagnostic: &mut AttemptDiagnostics,
+    ) -> Result<DeviceReply, ExchangeError> {
         loop {
-            let read = match timeout_at(deadline, self.channel.receive(&mut self.read_buffer)).await
+            let receive_deadline = if diagnostic.received_bytes == 0 {
+                window.first_byte_deadline
+            } else {
+                window.frame_deadline.unwrap_or(window.deadline)
+            };
+            if Instant::now() >= receive_deadline {
+                diagnostic.timed_out(self.decoder.buffered_len());
+                return Err(ExchangeError::ResponseTimeout);
+            }
+            let read = match timeout_at(
+                receive_deadline,
+                self.channel.receive(&mut self.read_buffer),
+            )
+            .await
             {
                 Ok(Ok(read)) => read,
                 Ok(Err(error)) if is_receive_timeout(&error) => {
+                    diagnostic.timed_out(self.decoder.buffered_len());
                     return Err(ExchangeError::ResponseTimeout);
                 }
                 Ok(Err(error)) => {
                     self.channel_usable = false;
-                    return Err(error.into());
+                    return Err(interrupted_exchange(request.safety, error));
                 }
-                Err(_) => return Err(ExchangeError::ResponseTimeout),
+                Err(_) => {
+                    diagnostic.timed_out(self.decoder.buffered_len());
+                    return Err(ExchangeError::ResponseTimeout);
+                }
             };
             if read == 0 {
                 self.channel_usable = false;
-                return Err(ChannelError::Closed.into());
+                return Err(interrupted_exchange(request.safety, ChannelError::Closed));
             }
             if read > self.read_buffer.len() {
                 self.channel_usable = false;
-                return Err(ChannelError::Configuration(
-                    "channel returned more bytes than the receive buffer can hold",
-                )
-                .into());
+                return Err(interrupted_exchange(
+                    request.safety,
+                    ChannelError::Configuration(
+                        "channel returned more bytes than the receive buffer can hold",
+                    ),
+                ));
             }
-            for event in self.decoder.push(&self.read_buffer[..read]) {
-                let frame = match event {
-                    DecodeEvent::Frame(frame) => frame,
-                    DecodeEvent::Rejected(error) => {
-                        let _ = self.events.send(LinkEvent::RejectedFrame { id, error });
-                        continue;
-                    }
-                };
-                if frame.kind == FrameKind::Request
-                    && frame.wire_command == request_frame.wire_command
-                    && frame.address == request_frame.address
-                    && frame.physical_layer == request_frame.physical_layer
-                    && frame.expansion == request_frame.expansion
-                    && frame.payload == request_frame.payload
-                {
-                    let _ = self.events.send(LinkEvent::EchoDiscarded { id });
+            let received_at = Instant::now();
+            if diagnostic.send_elapsed.is_some() && diagnostic.received_bytes == 0 {
+                diagnostic.first_byte_elapsed = Some(received_at.duration_since(window.sent_at));
+            }
+            diagnostic.received_bytes = diagnostic.received_bytes.saturating_add(read);
+            let mut events = core::mem::take(&mut self.decoded_events);
+            self.decoder
+                .push_into(&self.read_buffer[..read], &mut events);
+            if received_at >= receive_deadline {
+                for event in events.drain(..) {
+                    self.dispatch_idle_event(event);
+                }
+                self.decoded_events = events;
+                diagnostic.timed_out(self.decoder.buffered_len());
+                return Err(ExchangeError::ResponseTimeout);
+            }
+            let frame_boundary = !events.is_empty();
+            let matching = self.route_reply_batch(&request, events.drain(..), diagnostic);
+            self.decoded_events = events;
+            if let Some(reply) = matching {
+                diagnostic.response_elapsed = diagnostic
+                    .send_elapsed
+                    .map(|_| received_at.duration_since(window.sent_at));
+                diagnostic.outcome = AttemptOutcome::Reply(reply.response_code);
+                return Ok(reply);
+            }
+            if let Some(limits) = self.response_timeouts {
+                if self.decoder.buffered_len() == 0 {
+                    window.frame_deadline = None;
+                } else if frame_boundary || window.frame_deadline.is_none() {
+                    window.frame_deadline = Some(capped_deadline(
+                        received_at,
+                        limits.frame_completion,
+                        window.deadline,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn route_reply_batch(
+        &self,
+        request: &AttemptRequest<'_>,
+        events: impl IntoIterator<Item = DecodeEvent>,
+        diagnostic: &mut AttemptDiagnostics,
+    ) -> Option<DeviceReply> {
+        let message = request.request;
+        let id = request.id;
+        let mut matching_reply = None;
+        for event in events {
+            let frame = match event {
+                DecodeEvent::Frame(frame) => frame,
+                DecodeEvent::Rejected(error) => {
+                    diagnostic.rejected_frames = diagnostic.rejected_frames.saturating_add(1);
+                    self.events.send(LinkEvent::RejectedFrame { id, error });
                     continue;
                 }
-                let Ok(reply) = DeviceReply::from_frame(frame) else {
-                    continue;
-                };
-                if reply.burst {
-                    if let Some(hub) = &self.burst_hub {
-                        hub.publish(reply.clone());
-                    }
-                    let _ = self.events.send(LinkEvent::Unsolicited(reply));
-                    continue;
-                }
-                if reply.command == logical_command(request_frame)
-                    && reply.address == request_frame.address
-                    && reply.physical_layer == request_frame.physical_layer
-                    && reply.frame_expansion == request_frame.expansion
-                {
-                    return Ok(reply);
-                }
-                let _ = self.events.send(LinkEvent::StaleFrame {
+            };
+            if message.matches_echo(&frame) {
+                diagnostic.echoes = diagnostic.echoes.saturating_add(1);
+                self.events.send(LinkEvent::EchoDiscarded { id });
+                continue;
+            }
+            let Ok(reply) = DeviceReply::from_frame(frame) else {
+                diagnostic.unrelated_frames = diagnostic.unrelated_frames.saturating_add(1);
+                continue;
+            };
+            if reply.burst {
+                diagnostic.burst_frames = diagnostic.burst_frames.saturating_add(1);
+                self.publish_burst(reply);
+                continue;
+            }
+            if matching_reply.is_some() {
+                diagnostic.unrelated_replies = diagnostic.unrelated_replies.saturating_add(1);
+                self.events.send(LinkEvent::LateResponse(reply));
+            } else if reply.command == message.command
+                && reply.address == message.address
+                && reply.physical_layer == message.physical_layer
+                && reply.frame_expansion == message.frame_expansion
+            {
+                matching_reply = Some(reply);
+            } else {
+                diagnostic.unrelated_replies = diagnostic.unrelated_replies.saturating_add(1);
+                self.events.send(LinkEvent::StaleFrame {
                     id,
                     command: reply.command,
                 });
             }
         }
+        matching_reply
     }
 
     fn mark_cancelled(&self, id: u64) {
         self.counters.cancelled.fetch_add(1, Ordering::Relaxed);
-        let _ = self.events.send(LinkEvent::Cancelled { id });
+        self.events.send(LinkEvent::Cancelled { id });
+    }
+
+    fn mark_started(&self, job: &Job) {
+        self.counters.started.fetch_add(1, Ordering::Relaxed);
+        self.events.send(LinkEvent::Started {
+            id: job.id,
+            command: job.request.command,
+        });
     }
 
     fn mark_completed(&self, id: u64) {
         self.counters.completed.fetch_add(1, Ordering::Relaxed);
-        let _ = self.events.send(LinkEvent::Completed { id });
+        self.events.send(LinkEvent::Completed { id });
     }
 
     fn mark_failed(&self, id: u64, error: &ExchangeError) {
         self.counters.failed.fetch_add(1, Ordering::Relaxed);
-        let _ = self.events.send(LinkEvent::Failed {
+        self.events.send(LinkEvent::Failed {
             id,
             reason: error_reason(error),
         });
     }
 }
 
-fn resolved_safety(request: &Request) -> OperationSafety {
-    request.retry_safety.unwrap_or_else(|| {
-        command_descriptor(request.command).map_or(OperationSafety::Action, |entry| entry.safety)
-    })
+impl<C: ByteChannel> Drop for LinkRunner<C> {
+    fn drop(&mut self) {
+        self.fail_pending_jobs();
+    }
+}
+
+fn resolved_safety(
+    declared: Option<OperationSafety>,
+    requested: Option<OperationSafety>,
+) -> OperationSafety {
+    use OperationSafety::{Action, IdempotentWrite, ReadOnly};
+    match (declared, requested) {
+        (Some(Action), _) | (_, Some(Action)) | (None, None) => Action,
+        (Some(IdempotentWrite), _) | (_, Some(IdempotentWrite)) => IdempotentWrite,
+        (Some(ReadOnly), _) | (None, Some(ReadOnly)) => ReadOnly,
+    }
 }
 
 fn catalog_safety(request: &Request) -> Option<OperationSafety> {
@@ -1952,6 +2532,19 @@ fn requests_can_coalesce(leader: &Job, candidate: &Job) -> bool {
     candidate.request == leader.request
         && candidate.transmit_prefix.is_empty()
         && candidate.policy == leader.policy
+}
+
+fn has_waiters(waiter: &oneshot::Sender<JobResult>, followers: &[QueueEntry<Job>]) -> bool {
+    !waiter.is_closed()
+        || followers.iter().any(|entry| {
+            let job = entry.item();
+            job.deadline > Instant::now()
+                && job.reply.as_ref().is_some_and(|reply| !reply.is_closed())
+        })
+}
+
+fn response_timing_requested(job: &Job, followers: &[QueueEntry<Job>]) -> bool {
+    job.measure_response || followers.iter().any(|entry| entry.item().measure_response)
 }
 
 fn fail_stopped_job<C: ByteChannel>(runner: &LinkRunner<C>, job: &mut Job) {
@@ -1967,30 +2560,40 @@ fn fail_stopped_job<C: ByteChannel>(runner: &LinkRunner<C>, job: &mut Job) {
     }
 }
 
-fn logical_command(frame: &Frame) -> CommandCode {
-    if frame.wire_command == 31 && frame.payload.len() >= 2 {
-        CommandCode::new(u16::from_be_bytes([frame.payload[0], frame.payload[1]]))
-    } else {
-        CommandCode::from(frame.wire_command)
+async fn recover_channel<C: ByteChannel>(
+    channel: &mut C,
+    queues: &QueueSet<Job>,
+) -> Option<Result<bool, ChannelError>> {
+    let recover = channel.recover();
+    tokio::pin!(recover);
+    loop {
+        let notified = queues.notified();
+        if queues.input_closed() && queues.pending_total() == 0 {
+            return None;
+        }
+        tokio::select! {
+            result = &mut recover => return Some(result),
+            () = notified => {}
+        }
     }
-}
-
-async fn wait_before_retry(delay: Duration, deadline: Instant) -> Result<(), ExchangeError> {
-    if delay.is_zero() {
-        return Ok(());
-    }
-    let Some(wake) = Instant::now().checked_add(delay) else {
-        return Err(ExchangeError::Deadline);
-    };
-    if wake >= deadline {
-        return Err(ExchangeError::Deadline);
-    }
-    tokio::time::sleep_until(wake).await;
-    Ok(())
 }
 
 fn is_retryable_transport_error(error: &ExchangeError) -> bool {
     matches!(error, ExchangeError::ResponseTimeout)
+}
+
+fn capped_deadline(start: Instant, duration: Duration, deadline: Instant) -> Instant {
+    start
+        .checked_add(duration)
+        .map_or(deadline, |value| value.min(deadline))
+}
+
+fn interrupted_exchange(safety: OperationSafety, error: ChannelError) -> ExchangeError {
+    if safety == OperationSafety::ReadOnly {
+        ExchangeError::Channel(error)
+    } else {
+        ExchangeError::OutcomeUnknown(error)
+    }
 }
 
 fn is_receive_timeout(error: &ChannelError) -> bool {
@@ -2003,8 +2606,10 @@ const fn error_reason(error: &ExchangeError) -> &'static str {
         ExchangeError::CommandDenied { .. } => "command policy",
         ExchangeError::UnknownQueue(_) => "unknown queue",
         ExchangeError::Deadline => "end-to-end deadline",
+        ExchangeError::Cancelled => "no remaining callers",
         ExchangeError::ResponseTimeout => "response timeout",
         ExchangeError::SendTimeout => "send timeout",
+        ExchangeError::OutcomeUnknown(_) => "device outcome unknown",
         ExchangeError::Busy(_) => "transient device rejection",
         ExchangeError::DelayedResponse(_) => "delayed response",
         ExchangeError::Channel(_) => "transport",
@@ -2013,5 +2618,6 @@ const fn error_reason(error: &ExchangeError) -> &'static str {
         ExchangeError::RunnerStopped => "runner stopped",
         ExchangeError::RetryPolicy(_) => "invalid retry policy",
         ExchangeError::TransmitPrefix(_) => "transmit prefix limit",
+        ExchangeError::TransmitPrefixDisabled => "raw transmit prefixes disabled",
     }
 }

@@ -80,6 +80,9 @@ impl From<u16> for CommandCode {
 /// Application codec error.
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum OperationError {
+    /// Command 31 is a wire marker, not a logical operation.
+    #[error("use the logical command number instead of the Command 31 expansion marker")]
+    ExpansionMarker,
     /// The response names a different command.
     #[error("expected command {expected}, received command {actual}")]
     CommandMismatch {
@@ -201,6 +204,8 @@ impl Request {
     }
 
     /// Declares whether repeating this exact request can safely occur after an uncertain result.
+    ///
+    /// The link runner will not relax the safety classification of a known command.
     pub const fn with_retry_safety(mut self, safety: OperationSafety) -> Self {
         self.retry_safety = Some(safety);
         self
@@ -208,6 +213,10 @@ impl Request {
 
     /// Validates frame-size fields without cloning or encoding request data.
     pub fn validate(&self) -> Result<(), OperationError> {
+        self.address.validate()?;
+        if self.command.get() == 31 {
+            return Err(OperationError::ExpansionMarker);
+        }
         let service_bytes = usize::from(self.command.is_expanded()) * 2;
         let payload_len = self.data.len().saturating_add(service_bytes);
         if payload_len > usize::from(u8::MAX) {
@@ -218,6 +227,61 @@ impl Request {
                 self.frame_expansion.len(),
             )));
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(crate) fn matches_echo(&self, frame: &Frame) -> bool {
+        if frame.kind != FrameKind::Request
+            || self.address != frame.address
+            || self.physical_layer != frame.physical_layer
+            || self.frame_expansion != frame.expansion
+        {
+            return false;
+        }
+        if self.command.is_expanded() {
+            frame.wire_command == 31
+                && frame
+                    .payload
+                    .strip_prefix(&self.command.get().to_be_bytes()[..])
+                    == Some(self.data.as_slice())
+        } else {
+            u16::from(frame.wire_command) == self.command.get() && frame.payload == self.data
+        }
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(crate) fn append_encoded(&self, output: &mut Vec<u8>) -> Result<(), OperationError> {
+        self.validate()?;
+        let expanded = self.command.is_expanded();
+        let length = self.data.len() + usize::from(expanded) * 2;
+        let count = u8::try_from(length).map_err(|_| WireError::PayloadLength(length))?;
+        let wire_command = if expanded {
+            31
+        } else {
+            u8::try_from(self.command.get())
+                .map_err(|_| OperationError::InvalidValue("standard command number"))?
+        };
+        let delimiter = FrameKind::Request.delimiter_base()
+            | self.physical_layer.delimiter_bit()
+            | if self.address.encoded_len() == 5 {
+                0x80
+            } else {
+                0
+            }
+            | (u8::try_from(self.frame_expansion.len()).unwrap_or_default() << 5);
+        let number = self.command.get().to_be_bytes();
+        crate::wire::EncodedFrame {
+            preambles: self.preambles,
+            delimiter,
+            address: self.address,
+            burst: false,
+            expansion: &self.frame_expansion,
+            header: [wire_command, count],
+            payload_prefix: if expanded { &number } else { &[] },
+            payload: &self.data,
+        }
+        .append_to(output);
         Ok(())
     }
 
@@ -248,6 +312,43 @@ impl Request {
         };
         frame.delimiter()?;
         Ok(frame)
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+mod encoding_tests {
+    use super::*;
+    use crate::Master;
+
+    #[test]
+    fn runner_encoding_matches_public_frames_and_echoes() {
+        let addresses = [
+            Address::polling(63, Master::Secondary).unwrap(),
+            Address::unique(0x3fff, 0x00ff_ffff, Master::Primary).unwrap(),
+        ];
+        let prefix = [0xff, 0x55];
+        let mut bytes = Vec::new();
+        for address in addresses {
+            for command in [0_u16, 1, 255, 256, 554, u16::MAX] {
+                for physical in [PhysicalLayer::Fsk, PhysicalLayer::Psk] {
+                    let request = Request::new(address, command, alloc::vec![0, 0xff, 7])
+                        .with_preambles(20)
+                        .with_physical_layer(physical)
+                        .with_frame_expansion([0x12, 0xff, 0x34])
+                        .unwrap();
+                    let frame = request.to_frame().unwrap();
+                    bytes.clear();
+                    bytes.extend(prefix);
+                    request.append_encoded(&mut bytes).unwrap();
+                    assert_eq!(&bytes[..prefix.len()], prefix);
+                    assert_eq!(&bytes[prefix.len()..], frame.encode().unwrap());
+                    assert!(request.matches_echo(&frame));
+                    let mut different = frame;
+                    different.payload[0] ^= 0x01;
+                    assert!(!request.matches_echo(&different));
+                }
+            }
+        }
     }
 }
 
@@ -284,7 +385,7 @@ impl DeviceReply {
             address,
             expansion,
             wire_command,
-            payload,
+            mut payload,
             ..
         } = frame;
         if !matches!(kind, FrameKind::Response | FrameKind::Burst) {
@@ -312,12 +413,13 @@ impl DeviceReply {
         } else {
             (CommandCode::from(wire_command), 2)
         };
+        payload.drain(..data_start);
         Ok(Self {
             address,
             command,
             response_code,
             device_status,
-            data: payload[data_start..].to_vec(),
+            data: payload,
             burst: kind == FrameKind::Burst,
             physical_layer,
             response_preambles: preambles,

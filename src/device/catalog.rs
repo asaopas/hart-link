@@ -293,6 +293,13 @@ impl DeviceCatalog {
         profile: DeviceProfile,
     ) -> Result<Option<DeviceProfile>, crate::device::SchemaError> {
         profile.validate()?;
+        self.insert_validated(profile)
+    }
+
+    fn insert_validated(
+        &mut self,
+        profile: DeviceProfile,
+    ) -> Result<Option<DeviceProfile>, crate::device::SchemaError> {
         if !self.profiles.contains_key(&profile.key) && self.profiles.len() >= self.limits.profiles
         {
             return Err(crate::device::SchemaError::CatalogProfileLimit(
@@ -300,6 +307,11 @@ impl DeviceCatalog {
             ));
         }
         Ok(self.profiles.insert(profile.key, profile))
+    }
+
+    #[cfg(feature = "fdi-package")]
+    pub(crate) fn extend_validated(&mut self, staged: BTreeMap<DeviceKey, DeviceProfile>) {
+        self.profiles.extend(staged);
     }
 
     /// Finds only the exact device type and revision.
@@ -312,6 +324,13 @@ impl DeviceCatalog {
 
     /// Loads one profile from JSON after structural validation.
     pub fn load_json(&mut self, bytes: &[u8]) -> Result<DeviceKey, CatalogLoadError> {
+        let profile = self.parse_json(bytes)?;
+        let key = profile.key;
+        self.insert_validated(profile)?;
+        Ok(key)
+    }
+
+    pub(crate) fn parse_json(&self, bytes: &[u8]) -> Result<DeviceProfile, CatalogLoadError> {
         if bytes.len() > self.limits.json_bytes {
             return Err(CatalogLoadError::JsonLimit {
                 actual: bytes.len(),
@@ -319,9 +338,8 @@ impl DeviceCatalog {
             });
         }
         let profile: DeviceProfile = serde_json::from_slice(bytes)?;
-        let key = profile.key;
-        self.insert(profile)?;
-        Ok(key)
+        profile.validate()?;
+        Ok(profile)
     }
 
     /// Returns the number of profiles.

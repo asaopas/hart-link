@@ -133,6 +133,8 @@ pub struct Frame {
 impl Frame {
     /// Encodes the canonical byte sequence including the checksum.
     pub fn encode(&self) -> Result<Vec<u8>, WireError> {
+        let mut output = Vec::new();
+        self.address.validate()?;
         if self.expansion.len() > 3 {
             return Err(WireError::ExpansionLength(self.expansion.len()));
         }
@@ -147,24 +149,17 @@ impl Frame {
             | self.physical_layer.delimiter_bit()
             | long_bit
             | (u8::try_from(self.expansion.len()).unwrap_or(0) << 5);
-        let mut output = Vec::with_capacity(
-            usize::from(self.preambles)
-                + 1
-                + self.address.encoded_len()
-                + self.expansion.len()
-                + 3
-                + self.payload.len(),
-        );
-        output.resize(usize::from(self.preambles), 0xff);
-        let checksum_start = output.len();
-        output.push(delimiter);
-        self.address
-            .write_to(self.kind == FrameKind::Burst, &mut output);
-        output.extend_from_slice(&self.expansion);
-        output.push(self.wire_command);
-        output.push(count);
-        output.extend_from_slice(&self.payload);
-        output.push(xor_checksum(&output[checksum_start..]));
+        EncodedFrame {
+            preambles: self.preambles,
+            delimiter,
+            address: self.address,
+            burst: self.kind == FrameKind::Burst,
+            expansion: &self.expansion,
+            header: [self.wire_command, count],
+            payload_prefix: &[],
+            payload: &self.payload,
+        }
+        .append_to(&mut output);
         Ok(output)
     }
 
@@ -181,5 +176,38 @@ impl Frame {
                 0
             }
             | (u8::try_from(self.expansion.len()).unwrap_or(0) << 5))
+    }
+}
+
+pub(crate) struct EncodedFrame<'a> {
+    pub(crate) preambles: u8,
+    pub(crate) delimiter: u8,
+    pub(crate) address: Address,
+    pub(crate) burst: bool,
+    pub(crate) expansion: &'a [u8],
+    pub(crate) header: [u8; 2],
+    pub(crate) payload_prefix: &'a [u8],
+    pub(crate) payload: &'a [u8],
+}
+
+impl EncodedFrame<'_> {
+    pub(crate) fn append_to(self, output: &mut Vec<u8>) {
+        output.reserve(
+            usize::from(self.preambles)
+                + 4
+                + self.address.encoded_len()
+                + self.expansion.len()
+                + self.payload_prefix.len()
+                + self.payload.len(),
+        );
+        output.resize(output.len() + usize::from(self.preambles), 0xff);
+        let start = output.len();
+        output.push(self.delimiter);
+        self.address.write_to(self.burst, output);
+        output.extend_from_slice(self.expansion);
+        output.extend(self.header);
+        output.extend_from_slice(self.payload_prefix);
+        output.extend_from_slice(self.payload);
+        output.push(xor_checksum(&output[start..]));
     }
 }

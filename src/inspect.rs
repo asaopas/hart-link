@@ -107,8 +107,14 @@ pub fn inspect_bytes(bytes: &[u8]) -> Result<FrameReport, InspectionIssue> {
             let (command, response_code, device_status, data_length) = if frame.kind
                 == FrameKind::Request
             {
-                let expanded = frame.wire_command == 31 && frame.payload.len() >= 2;
+                let expanded = frame.wire_command == 31;
                 let command = if expanded {
+                    if frame.payload.len() < 2 {
+                        return Err(InspectionIssue {
+                            code: "missing_expanded_command",
+                            message: "Command 31 requires a two-byte logical command number".into(),
+                        });
+                    }
                     CommandCode::new(u16::from_be_bytes([frame.payload[0], frame.payload[1]]))
                 } else {
                     CommandCode::from(frame.wire_command)

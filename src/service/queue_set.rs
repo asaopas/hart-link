@@ -285,7 +285,18 @@ pub(crate) enum QueuePushError {
 
 pub(crate) struct QueueEntry<T> {
     item: T,
+    _permit: QueuePermit,
+}
+
+struct QueuePermit {
+    queued: Arc<AtomicUsize>,
     _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for QueuePermit {
+    fn drop(&mut self) {
+        self.queued.fetch_sub(1, Ordering::Release);
+    }
 }
 
 impl<T> QueueEntry<T> {
@@ -293,7 +304,7 @@ impl<T> QueueEntry<T> {
         &self.item
     }
 
-    fn into_item(self) -> T {
+    pub(crate) fn into_item(self) -> T {
         self.item
     }
 }
@@ -303,7 +314,7 @@ struct QueueSlot<T> {
     capacity: usize,
     priority: AtomicU32,
     permits: Arc<Semaphore>,
-    queued: AtomicUsize,
+    queued: Arc<AtomicUsize>,
     entries: Mutex<VecDeque<QueueEntry<T>>>,
 }
 
@@ -314,7 +325,7 @@ impl<T> QueueSlot<T> {
             capacity: config.capacity(),
             priority: AtomicU32::new(config.priority().encode()),
             permits: Arc::new(Semaphore::new(config.capacity())),
-            queued: AtomicUsize::new(0),
+            queued: Arc::new(AtomicUsize::new(0)),
             entries: Mutex::new(VecDeque::new()),
         }
     }
@@ -445,11 +456,17 @@ impl<T> QueueSet<T> {
         if self.runner_closed.load(Ordering::Acquire) {
             return Err(QueuePushError::Closed);
         }
-        let permit = timeout_at(deadline, Arc::clone(&slot.permits).acquire_owned())
-            .await
-            .map_err(|_| QueuePushError::Deadline)?
-            .map_err(|_| QueuePushError::Closed)?;
-        self.finish_push(slot, item, permit)
+        let permit = match Arc::clone(&slot.permits).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(TryAcquireError::Closed) => return Err(QueuePushError::Closed),
+            Err(TryAcquireError::NoPermits) => {
+                timeout_at(deadline, Arc::clone(&slot.permits).acquire_owned())
+                    .await
+                    .map_err(|_| QueuePushError::Deadline)?
+                    .map_err(|_| QueuePushError::Closed)?
+            }
+        };
+        self.finish_push(slot, item, permit, Some(deadline))
     }
 
     pub(crate) fn try_push(&self, id: QueueId, item: T) -> Result<(), QueuePushError> {
@@ -464,7 +481,7 @@ impl<T> QueueSet<T> {
                     TryAcquireError::NoPermits => QueuePushError::Full,
                     TryAcquireError::Closed => QueuePushError::Closed,
                 })?;
-        self.finish_push(slot, item, permit)
+        self.finish_push(slot, item, permit, None)
     }
 
     fn finish_push(
@@ -472,15 +489,24 @@ impl<T> QueueSet<T> {
         slot: &QueueSlot<T>,
         item: T,
         permit: OwnedSemaphorePermit,
+        deadline: Option<Instant>,
     ) -> Result<(), QueuePushError> {
+        let mut entries = slot.entries();
         if self.runner_closed.load(Ordering::Acquire) {
             return Err(QueuePushError::Closed);
         }
-        slot.entries().push_back(QueueEntry {
-            item,
-            _permit: permit,
-        });
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(QueuePushError::Deadline);
+        }
         slot.queued.fetch_add(1, Ordering::Release);
+        entries.push_back(QueueEntry {
+            item,
+            _permit: QueuePermit {
+                queued: Arc::clone(&slot.queued),
+                _permit: permit,
+            },
+        });
+        drop(entries);
         self.notify.notify_one();
         Ok(())
     }
@@ -489,6 +515,9 @@ impl<T> QueueSet<T> {
         &self,
         cursor: &mut QueueCursor,
     ) -> Option<(QueueId, QueueEntry<T>)> {
+        if let [slot] = &*self.slots {
+            return slot.pop_front().map(|entry| (slot.id, entry));
+        }
         self.pop_strict(cursor)
             .or_else(|| self.pop_weighted(cursor))
     }
@@ -566,12 +595,19 @@ impl<T> QueueSet<T> {
         }
     }
 
-    pub(crate) fn finish_entry(&self, id: QueueId, entry: QueueEntry<T>) -> T {
+    pub(crate) fn remove(
+        &self,
+        id: QueueId,
+        matches: impl FnMut(&QueueEntry<T>) -> bool,
+    ) -> Option<T> {
+        let slot = self.slot(id).ok()?;
+        let mut entries = slot.entries();
+        let index = entries.iter().position(matches)?;
+        let entry = entries.remove(index)?;
+        drop(entries);
         let item = entry.into_item();
-        if let Ok(slot) = self.slot(id) {
-            slot.queued.fetch_sub(1, Ordering::Release);
-        }
-        item
+        self.notify.notify_one();
+        Some(item)
     }
 
     pub(crate) fn input_closed(&self) -> bool {
@@ -594,6 +630,10 @@ impl<T> QueueSet<T> {
 
     pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.notify.notified()
+    }
+
+    pub(crate) fn wake_runner(&self) {
+        self.notify.notify_one();
     }
 
     fn slot(&self, id: QueueId) -> Result<&QueueSlot<T>, QueueError> {

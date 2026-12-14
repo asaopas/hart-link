@@ -153,7 +153,7 @@ pub struct DeviceHealthSnapshot {
     pub cooldown_rejections: u64,
     /// Remaining cooldown duration.
     pub cooldown_remaining: Duration,
-    /// Smoothed successful duration used for read-only adaptation.
+    /// Smoothed successful attempt time, including transmission but not queue or retry delays.
     pub learned_response: Option<Duration>,
     /// Read-only operations started with a learned short timeout.
     pub adaptive_attempts: u64,
@@ -307,9 +307,11 @@ impl ManagedDeviceSession {
         self.check_cooldown(bypass_cooldown)?;
         let logical_started = Instant::now();
         let Some(fast_timeout) = self.adaptive_timeout(operation.command(), policy) else {
-            let attempt_started = Instant::now();
-            let result = self.session.execute(operation, queue, policy).await;
-            return self.finish(result, attempt_started.elapsed(), operation.command());
+            let result = self
+                .session
+                .execute_with_timing(operation, queue, policy)
+                .await;
+            return self.finish(result, operation.command());
         };
 
         {
@@ -321,10 +323,13 @@ impl ManagedDeviceSession {
             response_timeout: fast_timeout,
             ..policy
         };
-        let fast_started = Instant::now();
-        match self.session.execute(operation, queue, fast_policy).await {
-            Ok(value) => {
-                self.record_success(fast_started.elapsed(), operation.command());
+        match self
+            .session
+            .execute_with_timing(operation, queue, fast_policy)
+            .await
+        {
+            Ok((value, elapsed)) => {
+                self.record_success(elapsed, operation.command());
                 Ok(value)
             }
             Err(error) if is_response_timeout(&error) => {
@@ -347,9 +352,11 @@ impl ManagedDeviceSession {
                     total_timeout: remaining,
                     ..policy
                 };
-                let fallback_started = Instant::now();
-                let result = self.session.execute(operation, queue, fallback).await;
-                self.finish(result, fallback_started.elapsed(), operation.command())
+                let result = self
+                    .session
+                    .execute_with_timing(operation, queue, fallback)
+                    .await;
+                self.finish(result, operation.command())
             }
             Err(error) => {
                 self.record_failure(&error);
@@ -394,12 +401,11 @@ impl ManagedDeviceSession {
 
     fn finish<T>(
         &self,
-        result: Result<T, SessionError>,
-        elapsed: Duration,
+        result: Result<(T, Option<Duration>), SessionError>,
         command: CommandCode,
     ) -> Result<T, ManagedSessionError> {
         match result {
-            Ok(value) => {
+            Ok((value, elapsed)) => {
                 self.record_success(elapsed, command);
                 Ok(value)
             }
@@ -410,12 +416,15 @@ impl ManagedDeviceSession {
         }
     }
 
-    fn record_success(&self, elapsed: Duration, command: CommandCode) {
+    fn record_success(&self, elapsed: Option<Duration>, command: CommandCode) {
         let mut state = self.lock_state();
         state.successes = state.successes.saturating_add(1);
         state.consecutive_transport_failures = 0;
         state.cooldown_until = None;
-        if registered_read_only(command) && self.options.adaptive.is_some() {
+        if registered_read_only(command)
+            && self.options.adaptive.is_some()
+            && let Some(elapsed) = elapsed
+        {
             state.learned_response = Some(smoothed_duration(state.learned_response, elapsed));
         }
     }
@@ -467,6 +476,7 @@ fn is_transport_outage(error: &SessionError) -> bool {
             ExchangeError::ResponseTimeout
                 | ExchangeError::SendTimeout
                 | ExchangeError::Channel(_)
+                | ExchangeError::OutcomeUnknown(_)
                 | ExchangeError::RunnerStopped
         )
     )

@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use thiserror::Error;
 
 use crate::{
@@ -152,6 +154,20 @@ impl DeviceSession {
         let request = self.request(operation)?;
         let reply = self.link.request(request, queue, policy).await?;
         operation.decode_reply(&reply).map_err(SessionError::from)
+    }
+
+    pub(super) async fn execute_with_timing<O: crate::Operation>(
+        &self,
+        operation: &O,
+        queue: QueueId,
+        policy: RetryPolicy,
+    ) -> Result<(O::Output, Option<Duration>), SessionError> {
+        let request = self.request(operation)?;
+        let (reply, elapsed) = self
+            .link
+            .request_with_timing(request, queue, policy)
+            .await?;
+        Ok((operation.decode_reply(&reply)?, elapsed))
     }
 
     /// Executes an operation using the link client's configured defaults.

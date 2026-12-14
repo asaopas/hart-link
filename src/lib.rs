@@ -1,51 +1,5 @@
-//! Tools for communicating with HART devices.
-//!
-//! The architecture separates wire-byte representation, operation semantics,
-//! and exchange execution. Core types and the streaming decoder are available
-//! without the standard library. The asynchronous queue and network channels
-//! are enabled by the `runtime` feature.
-//!
-//! # Hardware validation status
-//!
-//! Wired HART communication has been exercised with real devices through a
-//! transparent Moxa TCP gateway and directly through a USB HART modem. The
-//! `wireless-hart` feature is covered by software tests but has not yet been
-//! exercised against real WirelessHART radios and Network Managers. See the
-//! `mesh` module for the reporting format and safety requirements for dumps.
-//!
-//! # Minimal wire example
-//!
-//! ```
-//! use hart_link::{Address, Master, Request, inspect_bytes};
-//!
-//! let address = Address::polling(0, Master::Primary)?;
-//! let bytes = Request::new(address, 0u8, vec![]).to_frame()?.encode()?;
-//! let report = inspect_bytes(&bytes).map_err(|issue| issue.message)?;
-//! assert_eq!(report.command.get(), 0);
-//! # Ok::<(), Box<dyn std::error::Error>>(())
-//! ```
-//!
-//! # Application-defined queues
-//!
-//! Runtime users define one or more independently bounded queues. Weighted queues rotate
-//! without starvation; strict queues explicitly precede weighted traffic.
-//!
-//! ```
-//! # #[cfg(feature = "runtime")]
-//! # {
-//! use hart_link::{QueueConfig, QueueId, QueuePriority};
-//!
-//! const CONTROL: QueueId = QueueId::new(10);
-//! const POLLING: QueueId = QueueId::new(20);
-//! let queues = [
-//!     QueueConfig::strict(CONTROL, 32, 10)?,
-//!     QueueConfig::weighted(POLLING, 256, 1)?,
-//! ];
-//! assert_eq!(queues[0].priority(), QueuePriority::strict(10));
-//! # }
-//! # Ok::<(), Box<dyn std::error::Error>>(())
-//! ```
-
+#![doc = include_str!("../README.md")]
+#![doc = include_str!("../CHANGELOG.md")]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs, rustdoc::broken_intra_doc_links)]
@@ -117,14 +71,15 @@ pub use wire::{
 
 #[cfg(feature = "runtime")]
 pub use service::{
-    AdaptiveTiming, CommandContext, CommandPolicy, CommandRouting, DEFAULT_LATE_RESPONSE_GUARD,
-    DeviceHealthConfigError, DeviceHealthOptions, DeviceHealthSnapshot, DeviceSnapshot,
-    ExchangeError, LinkBuildError, LinkBuilder, LinkClient, LinkConfig, LinkConfigError, LinkEvent,
-    LinkRunner, LinkSnapshot, MAXIMUM_LATE_RESPONSE_GUARD, MAXIMUM_LINK_DECODER_BUFFER,
-    MAXIMUM_LINK_EVENT_CAPACITY, MAXIMUM_LINK_QUEUES, MAXIMUM_LINK_READ_BUFFER,
-    MAXIMUM_QUEUE_CAPACITY, MAXIMUM_RETRY_DURATION, MAXIMUM_TOTAL_QUEUE_CAPACITY,
-    MAXIMUM_TRANSMIT_PREFIX, ManagedDeviceSession, ManagedSessionError, PendingReply, QueueClient,
-    QueueConfig, QueueConfigError, QueueError, QueueId, QueuePriority, QueueSnapshot, RetryCause,
-    RetryPolicy, RetryPolicyError, SnapshotError, SnapshotField, SnapshotOptions, StartError,
-    create_link, try_create_link,
+    AdaptiveTiming, AttemptDiagnostics, AttemptOutcome, CommandContext, CommandPolicy,
+    CommandRouting, DEFAULT_LATE_RESPONSE_GUARD, DeviceHealthConfigError, DeviceHealthOptions,
+    DeviceHealthSnapshot, DeviceSnapshot, ExchangeDiagnostics, ExchangeError, LinkBuildError,
+    LinkBuilder, LinkClient, LinkConfig, LinkConfigError, LinkEvent, LinkRunner, LinkSnapshot,
+    MAXIMUM_LATE_RESPONSE_GUARD, MAXIMUM_LINK_DECODER_BUFFER, MAXIMUM_LINK_EVENT_CAPACITY,
+    MAXIMUM_LINK_QUEUES, MAXIMUM_LINK_READ_BUFFER, MAXIMUM_QUEUE_CAPACITY, MAXIMUM_RETRY_DURATION,
+    MAXIMUM_TOTAL_QUEUE_CAPACITY, MAXIMUM_TRANSMIT_PREFIX, ManagedDeviceSession,
+    ManagedSessionError, PendingReply, QueueClient, QueueConfig, QueueConfigError, QueueError,
+    QueueId, QueuePriority, QueueSnapshot, ResponseTimeouts, RetryCause, RetryPolicy,
+    RetryPolicyError, SnapshotError, SnapshotField, SnapshotOptions, StartError, create_link,
+    try_create_link,
 };

@@ -535,9 +535,15 @@ fn typed_decoder_accepts_only_explicit_warnings_and_keeps_status() {
 #[test]
 fn every_logical_command_number_builds_a_frame() {
     for code in 0u16..=u16::MAX {
-        let frame = Request::new(short_address(), code, vec![])
-            .to_frame()
-            .unwrap();
+        let frame = Request::new(short_address(), code, vec![]).to_frame();
+        if code == 31 {
+            assert!(matches!(
+                frame,
+                Err(hart_link::OperationError::ExpansionMarker)
+            ));
+            continue;
+        }
+        let frame = frame.unwrap();
         if code > u16::from(u8::MAX) {
             assert_eq!(frame.wire_command, 31);
             assert_eq!(&frame.payload[..2], &code.to_be_bytes());
@@ -545,6 +551,46 @@ fn every_logical_command_number_builds_a_frame() {
             assert_eq!(u16::from(frame.wire_command), code);
         }
         assert!(frame.encode().is_ok());
+    }
+}
+
+#[test]
+fn malformed_direct_address_values_do_not_encode() {
+    for (address, expected) in [
+        (
+            Address::Polling {
+                node: 64,
+                master: Master::Secondary,
+            },
+            hart_link::WireError::PollingAddress(64),
+        ),
+        (
+            Address::Unique {
+                expanded_type: 0x4000,
+                device_id: 1,
+                master: Master::Primary,
+            },
+            hart_link::WireError::ExpandedDeviceType(0x4000),
+        ),
+        (
+            Address::Unique {
+                expanded_type: 1,
+                device_id: 0x0100_0000,
+                master: Master::Primary,
+            },
+            hart_link::WireError::DeviceIdentifier(0x0100_0000),
+        ),
+    ] {
+        let request = Request::new(address, 0_u8, vec![]);
+        assert_eq!(
+            request.validate(),
+            Err(hart_link::OperationError::Wire(expected.clone()))
+        );
+        let mut frame = Request::new(short_address(), 0_u8, vec![])
+            .to_frame()
+            .unwrap();
+        frame.address = address;
+        assert_eq!(frame.encode(), Err(expected));
     }
 }
 

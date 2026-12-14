@@ -35,7 +35,7 @@ The central rule is simple: application code owns cloneable clients; the
 runner owns the physical stream. This prevents concurrent requests from
 interleaving bytes on a shared HART medium.
 
-![HartLink request flow](docs/images/request-flow.svg)
+![HartLink request flow](https://raw.githubusercontent.com/asaopas/hart-link/22edfb75d221a6e531a047ebd8ea3de4048b761a/docs/images/request-flow.svg)
 
 ## What is included
 
@@ -60,6 +60,8 @@ payload definition.
 | transparent serial-over-TCP | exercised with real HART 5, 6, and 7 devices through a Moxa gateway |
 | direct wired HART | exercised with real devices through a USB HART modem |
 | emulator and fault injection | covered by automated fragmentation, noise, timeout, retry, queue, and resource-limit tests |
+| two wired masters | ACK separation and Burst delivery are tested with simulated second-master traffic; physical bus access timing has not been validated |
+| native HART-IP | Token-Passing and idle Publish handling are software-tested; real server validation is pending |
 | WirelessHART | software-tested host-side state only; real radio, gateway, and Network Manager validation is still pending |
 
 Hardware observations are interoperability evidence for the tested setup, not
@@ -72,20 +74,20 @@ transport:
 
 ```toml
 [dependencies]
-hart-link = "0.3"
+hart-link = "0.4"
 ```
 
 Choose only the hardware and subsystems the application actually uses:
 
 ```toml
 # Parser, encoder, inspector, operations, and common tables; no std or Tokio.
-hart-link = { version = "0.3", default-features = false }
+hart-link = { version = "0.4", default-features = false }
 
 # Runtime with both transparent TCP and serial transports.
-hart-link = { version = "0.3", features = ["serial"] }
+hart-link = { version = "0.4", features = ["serial"] }
 
 # Every optional subsystem, useful for a desktop laboratory tool.
-hart-link = { version = "0.3", features = ["full"] }
+hart-link = { version = "0.4", features = ["full"] }
 ```
 
 ## Architecture
@@ -110,7 +112,7 @@ The wire layer does not depend on typed operations. Operations do not depend on
 Tokio, TCP, or serial ports. Only `LinkRunner` owns the physical channel, while
 `LinkClient` can be cloned for independent application components.
 
-![HartLink module architecture](docs/images/architecture.svg)
+![HartLink module architecture](https://raw.githubusercontent.com/asaopas/hart-link/22edfb75d221a6e531a047ebd8ea3de4048b761a/docs/images/architecture.svg)
 
 ## Feature selection
 
@@ -161,12 +163,13 @@ Create the channel once, start one runner, and clone the client wherever the
 application needs access to the line:
 
 ```rust,no_run
+# #[cfg(feature = "tcp")]
+# async fn example() -> Result<(), Box<dyn std::error::Error>> {
 use std::time::Duration;
 use hart_link::{Address, LinkBuilder, Master, QueueConfig, QueueId, RetryPolicy};
 use hart_link::channel::{TcpChannel, TcpOptions};
 use hart_link::operation::ReadDeviceIdentity;
 
-# async fn example() -> Result<(), Box<dyn std::error::Error>> {
 let channel = TcpChannel::connect("192.0.2.10:4002", TcpOptions::default()).await?;
 let retry = RetryPolicy::default()
     .with_response_timeout(Duration::from_secs(2))
@@ -195,12 +198,12 @@ To scan a known polling range instead of addressing one known device, reuse the
 same client and describe the physical line explicitly:
 
 ```rust,no_run
+# #[cfg(feature = "runtime")]
+# async fn scan(client: &hart_link::LinkClient) -> Result<(), Box<dyn std::error::Error>> {
 use hart_link::Master;
 use hart_link::profile::{LineProfile, PollingWindow};
 use hart_link::service::discover_line;
-# use hart_link::LinkClient;
 
-# async fn scan(client: &LinkClient) -> Result<(), Box<dyn std::error::Error>> {
 let profile = LineProfile::single_segment(
     "line-1",
     PollingWindow::new(0, 15)?,
@@ -224,7 +227,7 @@ for device in report.devices {
 An `execute` call covers the complete lifecycle below. Its total deadline starts
 before enqueueing, so time spent waiting behind other commands is never hidden.
 
-![HartLink exchange lifecycle](docs/images/exchange-lifecycle.svg)
+![HartLink exchange lifecycle](https://raw.githubusercontent.com/asaopas/hart-link/22edfb75d221a6e531a047ebd8ea3de4048b761a/docs/images/exchange-lifecycle.svg)
 
 ## Queues and scheduling
 
@@ -234,7 +237,7 @@ class: one queue, two queues, and a larger layout all use the same scheduler.
 Queue identifiers are small values chosen by the application; they do not
 change the HART frame or consume bytes on the physical line.
 
-![HartLink multi-queue scheduler](docs/images/multi-queue-scheduler.svg)
+![HartLink multi-queue scheduler](https://raw.githubusercontent.com/asaopas/hart-link/22edfb75d221a6e531a047ebd8ea3de4048b761a/docs/images/multi-queue-scheduler.svg)
 
 Weighted queues rotate without starvation. Their weights describe relative
 shares only while several queues are ready. Empty queues never create an
@@ -253,9 +256,10 @@ can intentionally starve weighted work, so strict priority is explicit.
 The following is complete Rust configuration, not YAML or pseudocode:
 
 ```rust,no_run
+# #[cfg(feature = "emulator")]
+# fn example() -> Result<(), Box<dyn std::error::Error>> {
 use hart_link::{LinkBuilder, QueueConfig, QueueId, QueuePriority};
 # use hart_link::emulator::MemoryChannel;
-# fn example() -> Result<(), Box<dyn std::error::Error>> {
 # let (channel, _) = MemoryChannel::try_pair(8)?;
 const CONTROL: QueueId = QueueId::new(10);
 const INTERACTIVE: QueueId = QueueId::new(20);
@@ -296,9 +300,10 @@ The default builder already creates one bounded FIFO. An explicit one-queue
 layout is useful when the application wants a different identifier or capacity:
 
 ```rust,no_run
+# #[cfg(feature = "emulator")]
+# fn example() -> Result<(), Box<dyn std::error::Error>> {
 use hart_link::{LinkBuilder, QueueConfig, QueueId};
 # use hart_link::emulator::MemoryChannel;
-# fn example() -> Result<(), Box<dyn std::error::Error>> {
 # let (channel, _) = MemoryChannel::try_pair(8)?;
 const REQUESTS: QueueId = QueueId::new(40);
 let (link, _runner) = LinkBuilder::new(channel)
@@ -318,9 +323,10 @@ A rejected request consumes neither queue capacity nor a request identifier and
 increments `LinkSnapshot::denied`:
 
 ```rust,no_run
+# #[cfg(feature = "emulator")]
+# fn example() -> Result<(), Box<dyn std::error::Error>> {
 use hart_link::{CommandCode, CommandPolicy, CommandRouting, LinkBuilder, QueueConfig, QueueId};
 # use hart_link::emulator::MemoryChannel;
-# fn example() -> Result<(), Box<dyn std::error::Error>> {
 # let (channel, _) = MemoryChannel::try_pair(8)?;
 const DIAGNOSTICS: QueueId = QueueId::new(50);
 const GENERAL: QueueId = QueueId::new(60);
@@ -351,6 +357,83 @@ command allow-list with `or`. Policies can be combined with `and` or `or`;
 `CommandPolicy::custom` receives the full immutable request, both effective and
 catalog safety, and the effective queue. Admission is a local safety
 boundary, not authentication or authorization of a remote user.
+Only all-`0xff` preamble prefixes are accepted by default. If a trusted gateway
+needs a different wake sequence, enable `LinkBuilder::allow_raw_transmit_prefix`
+explicitly. Command policies do not parse those raw bytes. The prefix is sent
+once, not repeated with the command.
+
+## Diagnosing an exchange
+
+Use `LinkBuilder::from_stream` when the application already owns a Tokio
+`AsyncRead + AsyncWrite` stream. Opt in to `LinkEvent::ExchangeDiagnosed` to
+see queue time, transmission time, first-byte and reply times, retries, and
+counts of echoes, rejected frames, unrelated replies, and Burst frames. The
+event contains no raw payload bytes. Subscribe before sending the request and
+match the event's ID to `PendingReply::id()`. Coalesced reads share the leader's
+physical attempts.
+
+```rust
+# #[cfg(feature = "runtime")]
+# fn example() -> Result<(), Box<dyn std::error::Error>> {
+use hart_link::{LinkBuilder, ResponseTimeouts};
+use std::time::Duration;
+
+let (stream, _peer) = tokio::io::duplex(1024);
+let (client, runner) = LinkBuilder::from_stream(stream)
+    .exchange_diagnostics(true)
+    .response_timeouts(ResponseTimeouts {
+        first_byte: Duration::from_secs(2),
+        frame_completion: Duration::from_secs(1),
+    })
+    .build()?;
+let mut events = client.subscribe();
+# let _ = (&mut events, runner);
+# Ok(())
+# }
+```
+
+The two phase limits are optional and cannot extend the attempt's existing
+timeout or the request's absolute deadline. The first byte can be an echo or
+unrelated traffic. Timing on a TCP gateway measures delivery to the host, not
+symbol timing on the physical line. Set phase limits for your own transport and
+devices; the example values are not protocol defaults.
+
+To reproduce a problem without a device, explicitly record raw bytes using
+`RecordingChannel`, then build a `ReplayChannel` with `from_trace` or
+`from_pcapng`. PCAP-NG import accepts the HartLink capture layout, not arbitrary
+Wireshark captures. Use a complete recording: a PCAP-NG export does not retain
+the recorder's eviction counter. Review and sanitize payloads before sharing.
+
+## Recovering a transparent TCP link
+
+Use `ReconnectingTcpChannel` instead of `TcpChannel` to opt in to bounded
+recovery after a socket failure. Build one runner as before and keep using the
+same clients and queues after reconnect. Queued work keeps its original
+deadline, and an in-flight exchange is not replayed across connections. If a
+write or action may already have reached the device, handle
+`ExchangeError::OutcomeUnknown` by checking device state before deciding
+whether to repeat it. A plain response timeout is not proof that a write did
+not apply, either.
+
+```rust
+# #[cfg(feature = "tcp")]
+# async fn example() -> Result<(), Box<dyn std::error::Error>> {
+use hart_link::LinkBuilder;
+use hart_link::channel::{ReconnectingTcpChannel, TcpOptions, TcpReconnectOptions};
+
+let channel = ReconnectingTcpChannel::connect(
+    "192.0.2.10:4001",
+    TcpOptions::default(),
+    TcpReconnectOptions::default(),
+).await?;
+let (client, runner) = LinkBuilder::new(channel).build()?;
+# let _ = (client, runner);
+# Ok(())
+# }
+```
+
+The reconnect options control connection attempts, timeout, delay, and gateway
+settling. This is for transparent TCP-to-serial gateways, not native HART-IP.
 
 ## Managed device health and adaptive timing
 
@@ -369,10 +452,10 @@ actions, unknown commands, Busy handling, and delayed-response polling retain
 their caller-selected behavior.
 
 ```rust,no_run
+# #[cfg(feature = "runtime")]
+# fn example(session: hart_link::service::DeviceSession) -> Result<(), Box<dyn std::error::Error>> {
 use std::{num::NonZeroU8, time::Duration};
 use hart_link::{AdaptiveTiming, DeviceHealthOptions};
-# use hart_link::service::DeviceSession;
-# fn example(session: DeviceSession) -> Result<(), Box<dyn std::error::Error>> {
 let options = DeviceHealthOptions::default()
     .with_failure_threshold(NonZeroU8::new(3).unwrap())
     .with_cooldown(Duration::from_secs(10))
@@ -398,8 +481,9 @@ groups can be disabled with `SnapshotOptions`, including an identity-only
 snapshot that performs no I/O.
 
 ```rust,no_run
-use hart_link::{SnapshotOptions, service::DeviceSession};
-# async fn example(session: &DeviceSession) {
+# #[cfg(feature = "runtime")]
+# async fn example(session: &hart_link::service::DeviceSession) {
+use hart_link::SnapshotOptions;
 let snapshot = session.snapshot(SnapshotOptions::FULL).await;
 if let Some(primary) = snapshot.primary_value.value() {
     println!("PV: {} (unit {})", primary.value, primary.unit);
@@ -431,7 +515,8 @@ Communication-error summaries are never accepted as application warnings.
 ## Arbitrary and vendor commands
 
 `RawOperation` and `Request` support every logical command number in
-`0..=65535`; commands above 255 are carried through Command 31. The crate does
+`0..=65535`; commands above 255 are carried through the Command 31 expansion
+marker. Pass the logical number, not 31 itself, to request constructors. The crate does
 not invent unknown payload layouts. A vendor codec can implement `Operation`,
 and a known read-only or idempotent vendor operation can explicitly declare its
 retry safety. Unknown operations remain `Action`, so uncertain transport
@@ -484,9 +569,11 @@ Selected physical polling addresses can receive an additional pre-probe delay
 and their own response timeout without slowing every other address. Overrides
 use the address after applying a confirmed module shift:
 
-![HartLink adaptive discovery](docs/images/discovery-flow.svg)
+![HartLink adaptive discovery](https://raw.githubusercontent.com/asaopas/hart-link/22edfb75d221a6e531a047ebd8ea3de4048b761a/docs/images/discovery-flow.svg)
 
 ```rust,no_run
+# #[cfg(feature = "runtime")]
+# fn example() -> Result<(), hart_link::profile::AddressTimingError> {
 use std::time::Duration;
 use hart_link::profile::{AddressTiming, AddressTimings};
 
@@ -496,7 +583,8 @@ let timings = AddressTimings::new().with(
         .with_delay_before_probe(Duration::from_millis(500))
         .with_response_timeout(Duration::from_secs(8)),
 )?;
-# Ok::<(), hart_link::profile::AddressTimingError>(())
+# Ok(())
+# }
 ```
 
 Pass this set to `discover_line_with_address_timings`; ordinary

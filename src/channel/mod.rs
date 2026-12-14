@@ -6,14 +6,17 @@ use thiserror::Error;
 
 #[cfg(feature = "serial")]
 mod serial;
+mod stream;
 #[cfg(feature = "tcp")]
 mod tcp;
 
 #[cfg(feature = "serial")]
 pub use serial::{SerialChannel, SerialOptions};
+pub use stream::StreamChannel;
 #[cfg(feature = "tcp")]
 pub use tcp::{
-    DEFAULT_CONNECT_TIMEOUT, MAXIMUM_TCP_CONFIGURATION_DURATION, TcpChannel, TcpOptions,
+    DEFAULT_CONNECT_TIMEOUT, MAXIMUM_TCP_CONFIGURATION_DURATION, ReconnectingTcpChannel,
+    TcpChannel, TcpOptions, TcpReconnectOptions,
 };
 
 /// Type-erased future returned by a channel operation.
@@ -49,9 +52,10 @@ pub enum ChannelError {
 /// bytes or corrupt framing. The runner may cancel an idle read when queued work becomes ready.
 /// [`ChannelError::Timeout`] and [`std::io::ErrorKind::TimedOut`] returned by `receive` are treated
 /// as a missing response, so a read-only request may use its configured transport retry budget.
-/// Other receive errors stop the runner because the byte-stream state is no longer known.
-/// A cancelled or timed-out `send` is treated as indeterminate and the runner permanently stops
-/// using that channel, so custom implementations do not need to recover a partial write.
+/// Other receive errors require recovery or stop the runner because the byte-stream state is no
+/// longer known.
+/// A cancelled or timed-out `send` is indeterminate. The runner must stop or replace the
+/// underlying connection before sending any further commands.
 pub trait ByteChannel: Send {
     /// Sends the complete chunk or returns an error.
     fn send<'a>(&'a mut self, bytes: &'a [u8]) -> ChannelFuture<'a, ()>;
@@ -61,4 +65,12 @@ pub trait ByteChannel: Send {
 
     /// Flushes transport buffers when supported.
     fn flush(&mut self) -> ChannelFuture<'_, ()>;
+
+    /// Replaces a failed stream with a fresh connection after an indeterminate I/O result.
+    ///
+    /// Return `Ok(false)` when recovery is unsupported. Recovery must never replay a request
+    /// or reuse the failed stream. The runner stops if recovery returns an error.
+    fn recover(&mut self) -> ChannelFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
 }

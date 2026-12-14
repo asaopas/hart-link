@@ -93,3 +93,25 @@ fn package_catalog_limit_is_an_atomic_error_not_a_skipped_profile() {
     assert!(catalog.resolve(existing.key).is_some());
     assert!(catalog.resolve(imported.key).is_none());
 }
+
+#[test]
+fn package_replaces_only_the_staged_revision_at_capacity() {
+    let existing = profile(1);
+    let unchanged = profile(2);
+    let mut replacement = existing.clone();
+    replacement.display_name = "Updated description".into();
+    let mut catalog = DeviceCatalog::with_limits(hart_link::device::CatalogLimits {
+        profiles: 2,
+        json_bytes: 4096,
+    })
+    .unwrap();
+    catalog.insert(existing).unwrap();
+    catalog.insert(unchanged.clone()).unwrap();
+
+    let bytes = package(&[("replacement.json", &replacement)]);
+    let report = import_package(&bytes, &mut catalog, PackageLimits::default()).unwrap();
+    assert_eq!(report.devices, [replacement.key]);
+    assert_eq!(catalog.len(), 2);
+    assert_eq!(catalog.resolve(replacement.key), Some(&replacement));
+    assert_eq!(catalog.resolve(unchanged.key), Some(&unchanged));
+}

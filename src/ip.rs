@@ -9,7 +9,10 @@ use tokio::{
     time::timeout,
 };
 
-use crate::channel::{ByteChannel, ChannelError, ChannelFuture};
+use crate::{
+    channel::{ByteChannel, ChannelError, ChannelFuture},
+    wire::{FrameKind, MAX_ENCODED_FRAME_SIZE, xor_checksum},
+};
 
 /// Standard HART-IP server port.
 pub const DEFAULT_PORT: u16 = 5094;
@@ -295,6 +298,26 @@ pub struct IpSession<S> {
     published_dropped: u64,
     unmatched_skipped: u64,
     usable: bool,
+    incoming: PacketRead,
+}
+
+#[derive(Debug)]
+struct PacketRead {
+    header: [u8; IpPacket::HEADER_SIZE],
+    header_len: usize,
+    body: Vec<u8>,
+    body_read: usize,
+}
+
+impl PacketRead {
+    const fn new() -> Self {
+        Self {
+            header: [0; IpPacket::HEADER_SIZE],
+            header_len: 0,
+            body: Vec::new(),
+            body_read: 0,
+        }
+    }
 }
 
 impl IpSession<TcpStream> {
@@ -332,6 +355,7 @@ where
             published_dropped: 0,
             unmatched_skipped: 0,
             usable: true,
+            incoming: PacketRead::new(),
         }
     }
 
@@ -444,22 +468,15 @@ where
             body: body.to_vec(),
         };
         let encoded = packet.encode()?;
-        let result = timeout(self.timeouts.io, async {
+        // A caller can cancel this future after a partial write.
+        self.usable = false;
+        timeout(self.timeouts.io, async {
             self.stream.write_all(&encoded).await?;
             self.stream.flush().await
         })
-        .await;
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                self.usable = false;
-                return Err(IpError::Io(error));
-            }
-            Err(_) => {
-                self.usable = false;
-                return Err(IpError::Timeout("write"));
-            }
-        }
+        .await
+        .map_err(|_| IpError::Timeout("write"))??;
+        self.usable = true;
         self.next_sequence = self.next_sequence.wrapping_add(1);
         Ok(sequence)
     }
@@ -487,9 +504,26 @@ where
     }
 
     async fn receive_unbounded(&mut self) -> Result<IpPacket, IpError> {
-        let mut header = [0; IpPacket::HEADER_SIZE];
-        self.stream.read_exact(&mut header).await?;
-        let total = usize::from(u16::from_be_bytes([header[6], header[7]]));
+        if !self.usable {
+            return Err(IpError::StreamUnusable);
+        }
+        let result = self.read_packet().await;
+        if matches!(&result, Err(IpError::Io(_) | IpError::PacketLength { .. })) {
+            self.usable = false;
+        }
+        result
+    }
+
+    async fn read_packet(&mut self) -> Result<IpPacket, IpError> {
+        let incoming = &mut self.incoming;
+        while incoming.header_len < IpPacket::HEADER_SIZE {
+            incoming.header_len += read_nonempty(
+                &mut self.stream,
+                &mut incoming.header[incoming.header_len..],
+            )
+            .await?;
+        }
+        let total = usize::from(u16::from_be_bytes([incoming.header[6], incoming.header[7]]));
         if total < IpPacket::HEADER_SIZE {
             return Err(IpError::PacketLength {
                 declared: total,
@@ -498,15 +532,32 @@ where
         }
         let body_len = total - IpPacket::HEADER_SIZE;
         if body_len > self.maximum_body {
-            discard_exact(&mut self.stream, body_len).await?;
+            let mut scratch = [0; 1024];
+            while incoming.body_read < body_len {
+                let count = (body_len - incoming.body_read).min(scratch.len());
+                incoming.body_read +=
+                    read_nonempty(&mut self.stream, &mut scratch[..count]).await?;
+            }
+            *incoming = PacketRead::new();
             return Err(IpError::BodyLimit(body_len));
         }
-        let mut bytes = header.to_vec();
-        bytes.resize(total, 0);
-        self.stream
-            .read_exact(&mut bytes[IpPacket::HEADER_SIZE..])
-            .await?;
-        IpPacket::decode(&bytes, self.maximum_body)
+        incoming.body.resize(body_len, 0);
+        while incoming.body_read < body_len {
+            incoming.body_read +=
+                read_nonempty(&mut self.stream, &mut incoming.body[incoming.body_read..]).await?;
+        }
+        let PacketRead { header, body, .. } = core::mem::replace(incoming, PacketRead::new());
+        if header[1] & 0xf0 != 0 {
+            return Err(IpError::ReservedMessageBits(header[1] & 0xf0));
+        }
+        Ok(IpPacket {
+            version: header[0],
+            message_type: MessageType::try_from(header[1])?,
+            message_id: header[2],
+            status: header[3],
+            sequence: u16::from_be_bytes([header[4], header[5]]),
+            body,
+        })
     }
 
     async fn exchange_unchecked(
@@ -657,37 +708,46 @@ where
     }
 }
 
-async fn discard_exact(
+async fn read_nonempty(
     stream: &mut (impl AsyncRead + Unpin),
-    mut remaining: usize,
-) -> Result<(), std::io::Error> {
-    let mut scratch = [0u8; 1024];
-    while remaining > 0 {
-        let chunk = remaining.min(scratch.len());
-        stream.read_exact(&mut scratch[..chunk]).await?;
-        remaining -= chunk;
+    buffer: &mut [u8],
+) -> Result<usize, std::io::Error> {
+    match stream.read(buffer).await? {
+        0 => Err(std::io::ErrorKind::UnexpectedEof.into()),
+        count => Ok(count),
     }
-    Ok(())
 }
 
-/// Adapts direct-packet bodies to the shared byte-link runner.
+/// Adapts HART-IP Token-Passing PDUs to the shared byte-link runner.
+///
+/// The adapter strips wired preambles from requests and adds synthetic preambles
+/// to incoming frames for the stream decoder. Packet sequence numbers correlate replies.
 #[derive(Debug)]
 pub struct IpPacketChannel<S> {
     session: IpSession<S>,
     message_id: u8,
     pending: VecDeque<u8>,
+    expected: Option<(u16, u8)>,
+    unmatched: usize,
 }
 
 impl<S> IpPacketChannel<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    /// Creates an adapter for one application-message identifier.
+    /// Bridges a Token-Passing PDU session into the link runner.
+    ///
+    /// Use [`MessageId::TokenPassingPdu`]. The adapter reads Publish packets
+    /// while idle; it does not extend the server's inactivity timeout.
+    /// It supplies five synthetic preambles to the byte decoder, so the
+    /// decoder's minimum preamble count must not exceed five.
     pub const fn new(session: IpSession<S>, message_id: u8) -> Self {
         Self {
             session,
             message_id,
             pending: VecDeque::new(),
+            expected: None,
+            unmatched: 0,
         }
     }
 
@@ -698,13 +758,91 @@ where
 
     /// Recovers the underlying packet session when no byte exchange is active.
     pub fn into_session(self) -> Result<IpSession<S>, ChannelError> {
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && self.expected.is_none() {
             Ok(self.session)
         } else {
             Err(ChannelError::Configuration(
                 "HART-IP response bytes must be drained before recovering the session",
             ))
         }
+    }
+
+    fn accept_packet(&mut self, packet: IpPacket) -> Result<(), ChannelError> {
+        if packet.version != self.session.protocol_version {
+            return Err(ip_channel_error(IpError::ProtocolVersion {
+                expected: self.session.protocol_version,
+                actual: packet.version,
+            }));
+        }
+        if packet.message_id != self.message_id {
+            return self.skip_packet();
+        }
+        if packet.message_type == MessageType::Publish {
+            if packet.status == 0 {
+                self.queue_pdu(packet.body, true, 0)?;
+            }
+            return Ok(());
+        }
+        let Some((sequence, master)) = self.expected else {
+            return Ok(());
+        };
+        if packet.sequence != sequence {
+            return self.skip_packet();
+        }
+        self.expected = None;
+        if packet.status != 0 || packet.message_type == MessageType::Nak {
+            return Err(ip_channel_error(IpError::RemoteStatus(packet.status)));
+        }
+        if packet.message_type != MessageType::Response {
+            return Err(ip_channel_error(IpError::UnexpectedMessageType(
+                packet.message_type,
+            )));
+        }
+        self.queue_pdu(packet.body, false, master)
+    }
+
+    fn skip_packet(&mut self) -> Result<(), ChannelError> {
+        if self.expected.is_none() {
+            return Ok(());
+        }
+        self.unmatched += 1;
+        self.session.unmatched_skipped = self.session.unmatched_skipped.saturating_add(1);
+        if self.unmatched > self.session.maximum_unmatched {
+            return Err(ip_channel_error(IpError::Sequence));
+        }
+        Ok(())
+    }
+
+    fn queue_pdu(
+        &mut self,
+        mut pdu: Vec<u8>,
+        publish: bool,
+        master: u8,
+    ) -> Result<(), ChannelError> {
+        let kind = if publish {
+            FrameKind::Burst
+        } else {
+            FrameKind::Response
+        };
+        let Some(pdu) = pdu_body_mut(&mut pdu).filter(|pdu| {
+            valid_pdu(pdu)
+                && match FrameKind::from_delimiter(pdu[0]) {
+                    Some(FrameKind::Response) => true,
+                    Some(FrameKind::Burst) => publish,
+                    _ => false,
+                }
+        }) else {
+            return Err(ChannelError::Configuration(
+                "invalid HART-IP Token-Passing PDU",
+            ));
+        };
+        let last = pdu.len() - 1;
+        pdu[0] = (pdu[0] & !0x07) | kind.delimiter_base();
+        pdu[1] = (pdu[1] & 0x3f) | if publish { 0x40 } else { master };
+        pdu[last] = xor_checksum(&pdu[..last]);
+        self.pending.extend([0xff; 5]);
+        self.pending.extend(pdu.iter().copied());
+        Ok(())
     }
 }
 
@@ -714,20 +852,43 @@ where
 {
     fn send<'a>(&'a mut self, bytes: &'a [u8]) -> ChannelFuture<'a, ()> {
         Box::pin(async move {
+            if self.message_id != u8::from(MessageId::TokenPassingPdu) {
+                return Err(ChannelError::Configuration(
+                    "the HART-IP byte-channel adapter requires Token-Passing PDUs",
+                ));
+            }
             if !self.pending.is_empty() {
                 return Err(ChannelError::Configuration(
                     "previous HART-IP response bytes were not drained",
                 ));
             }
-            let packet = self
+            if !self.session.is_open() {
+                return Err(ip_channel_error(IpError::NotOpen));
+            }
+            if bytes.len() > MAX_ENCODED_FRAME_SIZE {
+                return Err(ChannelError::Configuration(
+                    "HART request exceeds the frame limit",
+                ));
+            }
+            let mut framed = bytes.to_vec();
+            let pdu = pdu_body_mut(&mut framed)
+                .filter(|pdu| {
+                    valid_pdu(pdu) && FrameKind::from_delimiter(pdu[0]) == Some(FrameKind::Request)
+                })
+                .ok_or(ChannelError::Configuration(
+                    "invalid HART request for Token-Passing PDU",
+                ))?;
+            let master = pdu[1] & 0x80;
+            let last = pdu.len() - 1;
+            pdu[1] &= 0x3f;
+            pdu[last] = xor_checksum(&pdu[..last]);
+            let sequence = self
                 .session
-                .request(self.message_id, bytes)
+                .send(MessageType::Request, self.message_id, pdu)
                 .await
                 .map_err(ip_channel_error)?;
-            while let Some(published) = self.session.take_published() {
-                self.pending.extend(published.body);
-            }
-            self.pending.extend(packet.body);
+            self.expected = Some((sequence, master));
+            self.unmatched = 0;
             Ok(())
         })
     }
@@ -739,8 +900,18 @@ where
                     "HART-IP receive buffer cannot be empty",
                 ));
             }
-            if self.pending.is_empty() {
-                return Err(ChannelError::Closed);
+            while self.pending.is_empty() {
+                tokio::task::consume_budget().await;
+                if let Some(packet) = self.session.take_published() {
+                    self.accept_packet(packet)?;
+                    continue;
+                }
+                let packet = self
+                    .session
+                    .receive_unbounded()
+                    .await
+                    .map_err(ip_channel_error)?;
+                self.accept_packet(packet)?;
             }
             let count = buffer.len().min(self.pending.len());
             for destination in &mut buffer[..count] {
@@ -753,6 +924,23 @@ where
     fn flush(&mut self) -> ChannelFuture<'_, ()> {
         Box::pin(async { Ok(()) })
     }
+}
+
+fn pdu_body_mut(bytes: &mut [u8]) -> Option<&mut [u8]> {
+    let start = bytes.iter().position(|byte| *byte != 0xff)?;
+    Some(&mut bytes[start..])
+}
+
+fn valid_pdu(bytes: &[u8]) -> bool {
+    let Some(&delimiter) = bytes.first() else {
+        return false;
+    };
+    let address_len = if delimiter & 0x80 == 0 { 1 } else { 5 };
+    let count = 2 + address_len + usize::from((delimiter >> 5) & 3);
+    bytes
+        .get(count)
+        .is_some_and(|size| bytes.len() == count + 2 + usize::from(*size))
+        && xor_checksum(bytes) == 0
 }
 
 fn ip_channel_error(error: IpError) -> ChannelError {

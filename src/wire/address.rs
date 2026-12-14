@@ -48,27 +48,36 @@ pub enum Address {
 }
 
 impl Address {
+    /// Validates address fields, including when a public enum variant was constructed directly.
+    pub const fn validate(self) -> Result<(), WireError> {
+        match self {
+            Self::Polling { node, .. } if node > 63 => Err(WireError::PollingAddress(node)),
+            Self::Unique { expanded_type, .. } if expanded_type > 0x3fff => {
+                Err(WireError::ExpandedDeviceType(expanded_type))
+            }
+            Self::Unique { device_id, .. } if device_id > 0x00ff_ffff => {
+                Err(WireError::DeviceIdentifier(device_id))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Creates a validated short address.
     pub fn polling(node: u8, master: Master) -> Result<Self, WireError> {
-        if node > 63 {
-            return Err(WireError::PollingAddress(node));
-        }
-        Ok(Self::Polling { node, master })
+        let address = Self::Polling { node, master };
+        address.validate()?;
+        Ok(address)
     }
 
     /// Creates a validated long address.
     pub fn unique(expanded_type: u16, device_id: u32, master: Master) -> Result<Self, WireError> {
-        if expanded_type > 0x3fff {
-            return Err(WireError::ExpandedDeviceType(expanded_type));
-        }
-        if device_id > 0x00ff_ffff {
-            return Err(WireError::DeviceIdentifier(device_id));
-        }
-        Ok(Self::Unique {
+        let address = Self::Unique {
             expanded_type,
             device_id,
             master,
-        })
+        };
+        address.validate()?;
+        Ok(address)
     }
 
     /// Returns the number of address bytes in the frame.

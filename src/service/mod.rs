@@ -1,6 +1,7 @@
 //! Command execution through independently bounded, application-defined queues.
 
 mod burst;
+mod diagnostics;
 mod discovery;
 mod health;
 mod link;
@@ -16,6 +17,7 @@ pub use burst::{
     BurstSnapshot, BurstSubscription, BurstSubscriptionError, MAXIMUM_BURST_BUFFERED_DELIVERIES,
     MAXIMUM_BURST_SUBSCRIPTION_CAPACITY, MAXIMUM_BURST_SUBSCRIPTIONS, MAXIMUM_BURST_TRACKED_KEYS,
 };
+pub use diagnostics::{AttemptDiagnostics, AttemptOutcome, ExchangeDiagnostics, ResponseTimeouts};
 pub use discovery::{
     DiscoveredDevice, DiscoveryError, DiscoveryHintError, DiscoveryHints, DiscoveryOptions,
     DiscoveryReport, MAXIMUM_DISCOVERY_HINTS, discover_line, discover_line_with_address_timings,

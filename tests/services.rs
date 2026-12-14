@@ -391,7 +391,10 @@ async fn discovery_uses_profile_preamble_count() {
     };
     let channel = CaptureSend::default();
     let sent = channel.sent.clone();
-    let (client, runner) = hart_link::create_link(channel, hart_link::LinkConfig::default());
+    let (client, runner) = hart_link::LinkBuilder::new(channel)
+        .allow_raw_transmit_prefix(true)
+        .build()
+        .unwrap();
     let task = tokio::spawn(runner.run());
     let report = hart_link::service::discover_line(&client, &profile, Master::Primary)
         .await
