@@ -74,7 +74,7 @@ fn decoder_applies_the_memory_limit_before_copying_a_large_fragment() {
         minimum_preambles: 2,
         checksum_policy: ChecksumPolicy::Strict,
     });
-    assert!(decoder.push(&input).is_empty());
+    assert_eq!(decoder.push(&input), []);
     assert_eq!(decoder.buffered_len(), 2);
     assert_eq!(decoder.statistics().overflow_bytes, 999_994);
 }
@@ -137,7 +137,7 @@ fn decoder_handles_delimiter_dense_noise_iteratively() {
         checksum_policy: ChecksumPolicy::Strict,
     });
     let events = decoder.push(&vec![0x02; 16_384]);
-    assert!(events.is_empty());
+    assert_eq!(events, []);
     assert_eq!(decoder.buffered_len(), 0);
     assert_eq!(decoder.statistics().discarded_bytes, 16_384);
 }
@@ -376,7 +376,7 @@ fn inspector_reports_structure_and_known_class() {
     let report = inspect_bytes(&encoded).unwrap();
     assert_eq!(report.command, CommandCode::new(1));
     assert!(report.class.is_some());
-    assert!(report.issues.is_empty());
+    assert_eq!(report.issues, []);
     assert!(command_descriptor(report.command).is_some());
 }
 

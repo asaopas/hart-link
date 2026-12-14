@@ -6,7 +6,6 @@ rust-version = "1.91.0"
 description = "HART tools for embedded and asynchronous applications"
 readme = "README.md"
 repository = "https://github.com/asaopas/hart-link"
-homepage = "https://github.com/asaopas/hart-link"
 documentation = "https://docs.rs/hart-link"
 license = "MIT OR Apache-2.0"
 keywords = ["hart", "fieldbus", "industrial", "no-std"]
