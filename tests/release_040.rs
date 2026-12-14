@@ -189,7 +189,7 @@ async fn dropping_last_waiter_interrupts_retry_backoff_without_another_send() {
         .unwrap();
     let mut extra = Vec::new();
     peer.read_to_end(&mut extra).await.unwrap();
-    assert!(extra.is_empty());
+    assert_eq!(extra, [0_u8; 0]);
 }
 
 #[tokio::test(start_paused = true)]

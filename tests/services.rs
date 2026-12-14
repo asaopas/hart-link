@@ -350,7 +350,7 @@ async fn discovery_applies_delay_only_to_overridden_address() {
     )
     .await
     .unwrap();
-    assert!(report.devices.is_empty());
+    assert_eq!(report.devices, []);
     assert!(started.elapsed() >= std::time::Duration::from_millis(25));
     drop(client);
     task.abort();
@@ -400,7 +400,7 @@ async fn discovery_uses_profile_preamble_count() {
         .await
         .unwrap();
     assert_eq!(report.attempts, 1);
-    assert!(report.devices.is_empty());
+    assert_eq!(report.devices, []);
     let sent = sent.lock().unwrap();
     assert!(sent.starts_with(&[0x00, 0xaa, 0x55]));
     assert_eq!(&sent[3..23], &[0xff; 20]);
