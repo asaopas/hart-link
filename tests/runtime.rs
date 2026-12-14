@@ -940,7 +940,7 @@ async fn receive_timeout_uses_the_retry_budget_without_stopping_the_runner() {
     runner_task.await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_indeterminate_send_stops_the_runner_instead_of_reusing_the_stream() {
     let address = Address::polling(1, Master::Primary).unwrap();
     let (client, runner) = hart_link::create_link(HangingSend, hart_link::LinkConfig::default());
@@ -951,13 +951,16 @@ async fn an_indeterminate_send_stops_the_runner_instead_of_reusing_the_stream() 
             QueueId::DEFAULT,
             RetryPolicy {
                 response_timeout: Duration::from_millis(10),
-                total_timeout: Duration::from_millis(20),
+                total_timeout: Duration::from_secs(1),
                 ..RetryPolicy::default()
             },
         )
         .await
         .unwrap_err();
-    assert!(matches!(error, hart_link::ExchangeError::SendTimeout));
+    assert!(
+        matches!(error, hart_link::ExchangeError::SendTimeout),
+        "expected the send timeout before the total deadline, got {error:?}"
+    );
     runner_task.await.unwrap();
     assert!(matches!(
         client.try_start(
